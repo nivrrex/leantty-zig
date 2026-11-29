@@ -194,6 +194,7 @@ pub fn run(alloc: std.mem.Allocator, cfg_in: Config, cfg_src: ?*config.Config) !
     if (getenv("LEANTTY_CONPTY_ERASE_FIX")) |p| {
         conpty_fix = !std.mem.eql(u8, std.mem.span(p), "0");
     }
+    conpty_fix_fixer.erase_fix = conpty_fix;
     conpty_fix_fixer.cursor_fix = if (getenv("LEANTTY_CONPTY_CURSOR_FIX")) |p|
         !std.mem.eql(u8, std.mem.span(p), "0")
     else
@@ -346,11 +347,15 @@ pub fn run(alloc: std.mem.Allocator, cfg_in: Config, cfg_src: ?*config.Config) !
             var chunk: []const u8 = buf[0..n];
             // ConPTY 的行重写擦除不足（Windows 上的 Tab 补全残留）由 conptyfix 补 ESC[K]；
             // Linux 侧默认关闭，同名环境变量可用于重放验证。
-            if (conpty_fix) {
-                chunk = conpty_fix_fixer.feed(chunk, &conpty_fix_buf);
+            if (conpty_fix or conpty_fix_fixer.cursor_fix) {
+                chunk = try conpty_fix_fixer.feed(chunk, &conpty_fix_buf);
             }
             term.feed(chunk);
         } else backlog = true; // 达到块数上限：还有数据没吃完
+        if (conpty_fix or conpty_fix_fixer.cursor_fix) {
+            const pending = try conpty_fix_fixer.flushPending(&conpty_fix_buf);
+            term.feed(pending);
+        }
         const had_data = pty_chunks > 0;
         if (had_data and prev_had_data) backlog = true; // 连续两轮都有数据 → 处于突发中
         prev_had_data = had_data;
@@ -1044,7 +1049,7 @@ var reload_seen_once = false;
 var out_dump: ?*anyopaque = null;
 /// ConPTY 行重写补丁是否启用（Linux 默认关闭，仅用于重放验证）。
 var conpty_fix: bool = false;
-var conpty_fix_buf: [256 * 1024 + 4096]u8 = undefined;
+var conpty_fix_buf: [320 * 1024]u8 = undefined;
 var conpty_fix_fixer: conptyfix.Fixer = .{};
 
 var colors_dump_path: ?[]const u8 = null;
@@ -1275,11 +1280,14 @@ fn reloadConfig(
         return false;
     };
     defer alloc.free(text);
+    const decode_buf = alloc.alloc(u8, text.len * 3 + 1) catch return false;
+    defer alloc.free(decode_buf);
 
     const src = cfg_src orelse return false;
     // 每次从默认值重建文件层，再重新应用命令行/环境覆盖；这样删除配置键会恢复默认，
     // 而不是继续使用上一次解析留下的值。新 arena 仅在解析成功后替换旧 arena。
     var next_arena = std.heap.ArenaAllocator.init(alloc);
+    errdefer next_arena.deinit();
     const next_alloc = next_arena.allocator();
     var next_src: config.Config = .{};
     next_src.reload_font_size = src.reload_font_size;
@@ -1287,11 +1295,13 @@ fn reloadConfig(
     next_src.reload_font_family = src.reload_font_family;
     next_src.reload_cell_w = src.reload_cell_w;
     next_src.reload_cell_h = src.reload_cell_h;
+    const decoded = config.decodeText(text, decode_buf) catch |err| {
+        std.debug.print("config: 重新加载解码失败（{t}），保留原配置\n", .{err});
+        return false;
+    };
     var warnings: std.ArrayList(u8) = .empty;
     defer warnings.deinit(next_alloc);
-    const decoded = config.decodeText(text);
     config.applyToml(&next_src, next_alloc, decoded, &warnings) catch |err| {
-        next_arena.deinit();
         std.debug.print("config: 重新加载失败（{t}），保留原配置\n", .{err});
         return false;
     };

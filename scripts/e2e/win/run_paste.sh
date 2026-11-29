@@ -30,7 +30,7 @@ if ! set_clipboard_from_file "$PU/zh.txt"; then
   echo "FAIL A: 剪贴板未被设置"
   FAIL=$((FAIL + 1))
 fi
-start_instance pasteA -e 'cmd.exe /c findstr .'
+start_instance pasteA -e cmd.exe //c findstr .
 powershell -NoProfile -ExecutionPolicy Bypass -File "$SEND" -cmdLike 'i\pasteA' -keys '^+v' >/dev/null 2>&1
 sleep 1.5
 assert_grep "A 第一行" "第一行" "$(dump_file pasteA)"
@@ -44,7 +44,9 @@ if ! set_clipboard_from_file "$PU/zh.txt"; then
   echo "FAIL B: 剪贴板未被设置"
   FAIL=$((FAIL + 1))
 fi
-start_instance pasteB -e 'cmd.exe /c findstr .'
+start_instance pasteB -e cmd.exe //c findstr .
+# 实例启动可能唤醒其它剪贴板使用者：注入前再次设置并回读校验。
+set_clipboard_from_file "$PU/zh.txt" || true
 powershell -NoProfile -ExecutionPolicy Bypass -File "$SEND" -cmdLike 'i\pasteB' -keys '+{INSERT}' >/dev/null 2>&1
 sleep 1.5
 assert_grep "B 中文" "你好世界" "$(dump_file pasteB)"
@@ -55,7 +57,7 @@ if ! set_clipboard_from_file "$PU/heavy.txt"; then
   echo "FAIL C: 剪贴板未被设置"
   FAIL=$((FAIL + 1))
 fi
-start_instance pasteC -e 'cmd.exe /c more'
+start_instance pasteC -e cmd.exe //c more
 powershell -NoProfile -ExecutionPolicy Bypass -File "$SEND" -cmdLike 'i\pasteC' -keys '^+v' >/dev/null 2>&1
 sleep 2.5
 assert_grep "C 扩容重读" "clipboard-read cap=262144 -> -" "$(log_file pasteC)"
@@ -64,28 +66,49 @@ assert_not_grep "C 没有截断痕迹" "clipboard-read cap=262144 -> [0-9]* byte
 stop_instance pasteC
 
 echo "== D CRLF 载荷不重复换行 =="
-if ! set_clipboard_from_file "$PU/crlf.txt"; then
-  echo "FAIL D: 剪贴板未被设置"
+ZIG_BIN="${ZIG:-zig}"
+PROBE="$BUILD_TMP/keydump.exe"
+[ -x "$PROBE" ] || "$ZIG_BIN" cc -target x86_64-windows-gnu -O2 "$REPO/scripts/e2e/tools/keydump.c" -o "$PROBE" || {
+  echo "FAIL D: keydump 编译失败"
   FAIL=$((FAIL + 1))
+}
+if [ -x "$PROBE" ]; then
+  if ! set_clipboard_from_file "$PU/crlf.txt"; then
+    echo "FAIL D: 剪贴板未被设置"
+    FAIL=$((FAIL + 1))
+  fi
+  KF="$WORK/pasteD-keys.txt"
+  rm -f "$KF"
+  KEYDUMP_OUT="$(winpath "$KF")" start_instance pasteD -e "$(winpath "$PROBE")"
+  set_clipboard_from_file "$PU/crlf.txt" || true
+  powershell -NoProfile -ExecutionPolicy Bypass -File "$SEND" -cmdLike 'i\pasteD' -keys '^+v' >/dev/null 2>&1
+  sleep 1.5
+  if python - "$(cygpath -m "$KF")" <<'PY'
+import re, sys
+data = open(sys.argv[1], 'rb').read()
+hexbytes = b''.join(re.findall(rb'(?m)^([0-9a-f ]+)$', data))
+raw = bytes(int(x, 16) for x in hexbytes.split())
+start = raw.find(b'\x1b[200~')
+end = raw.find(b'\x1b[201~')
+if start < 0 or end < 0:
+    sys.exit(1)
+payload = raw[start + 6:end]
+sys.exit(0 if payload == b'alpha\nbeta\ngamma\n' and b'\r' not in payload else 1)
+PY
+  then
+    echo "PASS D CRLF 归一为 LF 且无重复空行"
+    PASS=$((PASS + 1))
+  else
+    echo "FAIL D CRLF 载荷字节不符合预期"
+    FAIL=$((FAIL + 1))
+  fi
+  stop_instance pasteD
 fi
-start_instance pasteD -e 'cmd.exe /c findstr .'
-powershell -NoProfile -ExecutionPolicy Bypass -File "$SEND" -cmdLike 'i\pasteD' -keys '^+v' >/dev/null 2>&1
-sleep 2.5
-# 控制台回显与程序输出共用同一光标位置，可能互相覆盖，所以只断言：
-#   * 三行内容都到了（内容完整性）
-#   * 前 6 行里没有空行（CRLF 若被重复归一，会多出空行）
-head6="$(dump_text pasteD | sed -n '1,6p')"
-assert_eq "D 前 6 行无空行" "0" "$(printf '%s
-' "$head6" | grep -c '^$')"
-assert_grep "D alpha" "alpha" "$(dump_file pasteD)"
-assert_grep "D beta" "beta" "$(dump_file pasteD)"
-assert_grep "D gamma" "gamma" "$(dump_file pasteD)"
-stop_instance pasteD
 
 echo "== E Ctrl+Insert 复制（无选区 → 全屏） =="
 printf 'COPY-MARKER-123\n' >"$PU/copy.txt"
 set_clipboard_from_file "$PU/copy.txt" || true
-start_instance pasteE -e 'cmd.exe /k'
+start_instance pasteE -e cmd.exe //k
 powershell -NoProfile -ExecutionPolicy Bypass -File "$SEND" -cmdLike 'i\pasteE' -keys 'echo COPIED-LINE-ABC{ENTER}' >/dev/null 2>&1
 sleep 1.2
 powershell -NoProfile -ExecutionPolicy Bypass -File "$SEND" -cmdLike 'i\pasteE' -keys '^{INSERT}' >/dev/null 2>&1

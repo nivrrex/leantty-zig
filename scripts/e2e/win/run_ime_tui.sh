@@ -34,7 +34,7 @@ cp "$BUILD_TMP/altui.exe" "$(unixpath "$WORK")/i/ime2/altui.exe"
 # 注意：CreateProcess 解析相对 exe 名用的是**本进程自己的 cwd**（不是 --working-directory），
 # 所以这里必须给绝对路径，否则会 ConPTY 启动失败。
 ALTUI_WIN="$(winpath "$(unixpath "$WORK")/i/ime2/altui.exe")"
-start_instance ime2 -e "$ALTUI_WIN $ROW $COL 40"
+start_instance ime2 -e "$ALTUI_WIN" "$ROW" "$COL" 40
 LOG=$(log_file ime2)
 
 # 切中文并用一个字符探是否真的进了组词态（Shift 是翻转，两种起始态都能覆盖）

@@ -22,9 +22,10 @@ extern fn w32_read_file(path: [*:0]const u8, buf: [*]u8, cap: c_int) c_int;
 extern fn w32_file_exists(path: [*:0]const u8) c_int;
 extern fn w32_init_console() void;
 
-const version = "0.1.25";
+const version = "0.1.26";
 
 var file_buf: [64 * 1024]u8 = undefined;
+var decode_buf: [96 * 1024]u8 = undefined;
 var font_family_buf: [256]u8 = undefined;
 var dump_buf: [512]u8 = undefined;
 var fallback_bufs: [8][128]u8 = undefined;
@@ -340,11 +341,16 @@ pub fn main(init: std.process.Init) !void {
                     x11.tty_read_file(path, &file_buf, file_buf.len);
                 if (n <= 0) std.debug.print("config: 读不到该文件，使用默认值\n", .{});
                 if (n > 0) {
-                    const decoded = config.decodeText(file_buf[0..@intCast(n)]);
-                    var warnings: std.ArrayList(u8) = .empty;
-                    defer warnings.deinit(cfg_alloc); // 与 applyToml 的 append 同一 allocator
-                    config.applyToml(&cfg, cfg_alloc, decoded, &warnings) catch {};
-                    if (warnings.items.len > 0) std.debug.print("{s}", .{warnings.items});
+                    const decoded = config.decodeText(file_buf[0..@intCast(n)], &decode_buf) catch |err| blk: {
+                        std.debug.print("config: 解码失败（{t}），使用默认值\n", .{err});
+                        break :blk null;
+                    };
+                    if (decoded) |text| {
+                        var warnings: std.ArrayList(u8) = .empty;
+                        defer warnings.deinit(cfg_alloc); // 与 applyToml 的 append 同一 allocator
+                        config.applyToml(&cfg, cfg_alloc, text, &warnings) catch {};
+                        if (warnings.items.len > 0) std.debug.print("{s}", .{warnings.items});
+                    }
                 }
             }
 

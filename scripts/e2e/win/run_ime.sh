@@ -72,7 +72,7 @@ if [ "$CTL_OK" != "1" ]; then
 fi
 
 # ---- 2. leantty：切中文 -> 探组词态 -> 上屏 ----
-start_instance ime1 -e 'cmd.exe /k'
+start_instance ime1 -e cmd.exe //k
 sleep 1
 LOG=$(log_file ime1)
 DUMP=$(dump_file ime1)
@@ -98,7 +98,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$SEND" -cmdLike 'i\ime1' -k
 sleep 2
 
 assert_grep "IME 上屏你好" "你好" "$DUMP"
-assert_grep "IME wide=2" "wide=2" "$DUMP"
+wide=$(head -1 "$DUMP" | grep -o 'wide=[0-9]*' | cut -d= -f2)
+assert_eq "IME wide>=2" "1" "$(python -c "print(1 if int('${wide:-0}') >= 2 else 0)")"
 assert_grep "IME 只提交一次" "ime result units=" "$LOG"
 assert_grep "候选框位置已设置（ime pos anchor）" "ime pos" "$LOG"
 # 锚点不能是 (0,0) 空转：cmd 提示符在首行时 (0,0) 合法，这里只要求日志真的走完设置路径

@@ -419,10 +419,12 @@ pub fn run(
                     needs_present = true;
                 },
                 EV_CHAR => {
-                    const cp: u32 = ev.codepoint;
-                    var tmp: [4]u8 = undefined;
-                    const n = std.unicode.utf8Encode(@intCast(cp), &tmp) catch 0;
-                    if (n > 0) writeInput(term, win, tmp[0..n]);
+                    if (!handleKeybinding(term, &writer, win, &cfg, alloc, ev.vk, ev.state)) {
+                        const cp: u32 = ev.codepoint;
+                        var tmp: [4]u8 = undefined;
+                        const n = std.unicode.utf8Encode(@intCast(cp), &tmp) catch 0;
+                        if (n > 0) writeInput(term, win, tmp[0..n]);
+                    }
                     needs_present = true;
                 },
                 EV_RESIZE => {
@@ -455,14 +457,29 @@ pub fn run(
         }
 
         // 子进程输出：每轮最多 64 块，避免高输出持续可用时饿死窗口事件。
-        const fix_on = if (getenv("LEANTTY_CONPTY_ERASE_FIX")) |p|
+        const erase_fix_on = if (getenv("LEANTTY_CONPTY_ERASE_FIX")) |p|
             !std.mem.eql(u8, std.mem.span(p), "0")
         else
             true;
+        const cursor_fix_on = if (getenv("LEANTTY_CONPTY_CURSOR_FIX")) |p|
+            !std.mem.eql(u8, std.mem.span(p), "0")
+        else
+            true;
+        conpty_fix_fixer.erase_fix = erase_fix_on;
+        conpty_fix_fixer.cursor_fix = cursor_fix_on;
+        const fix_on = erase_fix_on or cursor_fix_on;
         var read_chunks: u32 = 0;
         while (read_chunks < 64) : (read_chunks += 1) {
             const n = w32.w32_read(win, &out_buf, out_buf.len);
-            if (n <= 0) break;
+            if (n < 0) {
+                running = false;
+                break;
+            }
+            if (n == 0) {
+                // 子进程退出后仍可能有管道缓冲；只有读空后才结束，避免丢掉最后输出。
+                if (w32.w32_alive(win) == 0) running = false;
+                break;
+            }
             // LEANTTY_OUT_DUMP 记录 ConPTY 原始字节，必须在补丁处理之前写入。
             if (out_dump) |f| {
                 _ = w32.w32_fwrite(&out_buf, 1, @intCast(n), f);
@@ -474,21 +491,21 @@ pub fn run(
             // 光标列纠正默认开（`LEANTTY_CONPTY_CURSOR_FIX=0` 关）：
             // ConPTY 某些路径按"字符数"算输入行光标列，含中文时每行差"宽字符个数"格，
             // 表现是"删几个字后光标和文字之间出现空隙"。见 conptyfix 的 textMetrics()。
-            conpty_fix_fixer.cursor_fix = if (getenv("LEANTTY_CONPTY_CURSOR_FIX")) |p|
-                !std.mem.eql(u8, std.mem.span(p), "0")
-            else
-                true;
             if (fix_on) {
-                // ConPTY 行重写擦除不足（cmd 补全残留旧字符）；Fixer 自带跨块状态，
-                // 惯用式与文本被切在两次 read 之间也能识别。
-                chunk = conpty_fix_fixer.feed(chunk, fix_buf[0..]);
+                // 两类补丁独立开关；缓冲不足会显式返回错误，不会静默截断输出。
+                chunk = try conpty_fix_fixer.feed(chunk, fix_buf[0..]);
             }
             term.feed(chunk);
             activity = true;
         }
-        if (w32.w32_alive(win) == 0) running = false;
+        if (fix_on) {
+            // B 式文本没有终止序列；在一轮连续 read 全部排空后立即显示并清尾，
+            // 避免把 ESC[K 插进同一突发中的 UTF-8/字素簇边界。
+            const pending = try conpty_fix_fixer.flushPending(fix_buf[0..]);
+            term.feed(pending);
+        }
         if (!running and fix_on) {
-            const tail = conpty_fix_fixer.flush(fix_buf[0..]);
+            const tail = try conpty_fix_fixer.flush(fix_buf[0..]);
             term.feed(tail);
         }
 
@@ -700,6 +717,45 @@ fn sendWin32InputRecord(term: *vt.Wrapper, win: ?*anyopaque, ev: *const w32.Even
     return true;
 }
 
+fn handleKeybinding(
+    term: *vt.Wrapper,
+    writer: *std.Io.Writer.Allocating,
+    win: ?*anyopaque,
+    cfg: *const config.Config,
+    alloc: std.mem.Allocator,
+    vk: c_uint,
+    state: c_uint,
+) bool {
+    const shift = (state & 1) != 0;
+    const ctrl = (state & 2) != 0;
+    const alt = (state & 4) != 0;
+    for (cfg.keybindings) |maybe| {
+        const binding = maybe orelse continue;
+        var spec_buf: [128]u8 = undefined;
+        const spec_text: []const u8 = if (binding.mods.len == 0)
+            binding.key
+        else blk: {
+            const joined = std.fmt.bufPrint(&spec_buf, "{s}+{s}", .{ binding.mods, binding.key }) catch break :blk binding.key;
+            break :blk joined;
+        };
+        const spec = keybind.parse(spec_text) orelse continue;
+        if (spec.ctrl != ctrl or spec.shift != shift or spec.alt != alt) continue;
+        if (!keyMatches(spec.key, vk)) continue;
+        const action = keybind.actionFromName(binding.action) orelse continue;
+        switch (action) {
+            .copy => copyToClipboard(term, writer),
+            .paste => pasteFromClipboard(term, win, alloc),
+            .scroll_page_up => term.scrollDelta(-@as(isize, term.rows())),
+            .scroll_page_down => term.scrollDelta(@as(isize, term.rows())),
+            .scroll_top => term.scrollTop(),
+            .scroll_bottom => term.scrollBottom(),
+            .quit => std.process.exit(0),
+        }
+        return true;
+    }
+    return false;
+}
+
 fn handleKey(
     term: *vt.Wrapper,
     win: ?*anyopaque,
@@ -712,31 +768,9 @@ fn handleKey(
     const ctrl = (ev.state & 2) != 0;
     const alt = (ev.state & 4) != 0;
 
-    // 配置绑定优先于内置快捷键和编码器，与 Linux 侧一致。
-    for (cfg.keybindings) |maybe| {
-        const binding = maybe orelse continue;
-        var spec_buf: [128]u8 = undefined;
-        const spec_text: []const u8 = if (binding.mods.len == 0)
-            binding.key
-        else blk: {
-            const joined = std.fmt.bufPrint(&spec_buf, "{s}+{s}", .{ binding.mods, binding.key }) catch break :blk binding.key;
-            break :blk joined;
-        };
-        const spec = keybind.parse(spec_text) orelse continue;
-        if (spec.ctrl != ctrl or spec.shift != shift or spec.alt != alt) continue;
-        if (!keyMatches(spec.key, ev.vk)) continue;
-        const action = keybind.actionFromName(binding.action) orelse continue;
-        switch (action) {
-            .copy => copyToClipboard(term, writer),
-            .paste => pasteFromClipboard(term, win, alloc),
-            .scroll_page_up => term.scrollDelta(-@as(isize, term.rows())),
-            .scroll_page_down => term.scrollDelta(@as(isize, term.rows())),
-            .scroll_top => term.scrollTop(),
-            .scroll_bottom => term.scrollBottom(),
-            .quit => std.process.exit(0),
-        }
-        return;
-    }
+    // 配置绑定优先于内置快捷键和编码器，与 Linux 侧一致。EV_KEY 与 EV_CHAR 都走这里，
+    // 否则普通单键/Shift+单键只产生 WM_CHAR，永远不会命中配置。
+    if (handleKeybinding(term, writer, win, cfg, alloc, ev.vk, ev.state)) return;
 
     // 插入键区的剪贴板惯例（与 Linux 侧一致）：Ctrl+Insert = 复制、Shift+Insert = 粘贴。
     // 必须在编码前返回，否则 CSI 2~ 会同时发给子进程。
@@ -1242,6 +1276,20 @@ var reload_stamp: i64 = 0;
 var reload_size: i64 = -1;
 var reload_seen_once = false;
 
+fn cloneRetainedConfig(alloc: std.mem.Allocator, cfg: *config.Config) !void {
+    cfg.shell = try alloc.dupe(u8, cfg.shell);
+    if (cfg.dump_path) |p| cfg.dump_path = try alloc.dupe(u8, p);
+    if (cfg.command.len != 0) {
+        const args = try alloc.alloc([]const u8, cfg.command.len);
+        for (cfg.command, 0..) |arg, i| args[i] = try alloc.dupe(u8, arg);
+        cfg.command = args;
+    }
+    if (cfg.reload_font_size) |p| cfg.reload_font_size = try alloc.dupe(u8, p);
+    if (cfg.reload_font_family) |p| cfg.reload_font_family = try alloc.dupe(u8, p);
+    if (cfg.reload_cell_w) |p| cfg.reload_cell_w = try alloc.dupe(u8, p);
+    if (cfg.reload_cell_h) |p| cfg.reload_cell_h = try alloc.dupe(u8, p);
+}
+
 fn maybeReloadConfig(
     alloc: std.mem.Allocator,
     reload_arena: *std.heap.ArenaAllocator,
@@ -1272,23 +1320,33 @@ fn maybeReloadConfig(
     if (stamp == reload_stamp and size == reload_size) return false;
     reload_stamp = stamp;
     reload_size = size;
+    if (size >= load_buf.len) {
+        std.debug.print("config: 文件超过 {d} 字节，拒绝重新加载\n", .{load_buf.len});
+        return false;
+    }
+
+    const raw = w32.w32_read_file(@ptrCast(&pbuf), load_buf[0..].ptr, @intCast(load_buf.len));
+    if (raw <= 0) return false;
+    const decoded = config.decodeText(load_buf[0..@intCast(raw)], &config_decode_buf) catch |err| {
+        std.debug.print("config: 重新加载解码失败（{t}），保留原配置\n", .{err});
+        return false;
+    };
 
     // 从当前配置保留进程级字段，其余热加载字段先恢复默认，再叠加新文件。
     var next = cfg.*;
     next.resetReloadable();
     var next_arena = std.heap.ArenaAllocator.init(alloc);
+    errdefer next_arena.deinit();
     const next_alloc = next_arena.allocator();
-    const raw = w32.w32_read_file(@ptrCast(&pbuf), load_buf[0..].ptr, @intCast(load_buf.len));
-    if (raw <= 0) {
-        next_arena.deinit();
-        return false;
-    }
-    const decoded = config.decodeText(load_buf[0..@intCast(raw)]);
     var warnings: std.ArrayList(u8) = .empty;
     defer warnings.deinit(next_alloc);
     config.applyToml(&next, next_alloc, decoded, &warnings) catch |err| {
-        next_arena.deinit();
         std.debug.print("config: 重新加载失败（{t}），保留原配置\n", .{err});
+        return false;
+    };
+    // resetReloadable 保留的进程级字段可能指向旧 arena；在释放旧 arena 前深拷贝。
+    cloneRetainedConfig(next_alloc, &next) catch |err| {
+        std.debug.print("config: 重新加载分配失败（{t}），保留原配置\n", .{err});
         return false;
     };
     if (next.reload_font_size) |v| config.apply(&next, "font_size", v);
@@ -1300,16 +1358,22 @@ fn maybeReloadConfig(
         next.font_size = @min(@as(u32, @intFromFloat(@round(@max(px_f, 4.0)))), 512);
     }
     if (warnings.items.len > 0) std.debug.print("{s}", .{warnings.items});
-    reload_arena.deinit();
-    reload_arena.* = next_arena;
 
     const restart_wanted = next.cols != cfg.cols or next.rows != cfg.rows or
         next.scrollback_lines != cfg.scrollback_lines or
         (next.command.len != 0 and cfg.command.len == 0);
 
-    // 1) 配色 + 淡色/粗体/选区/光标色（presentFrame 每帧读这些全局）
-    term.setColors(vtcolors.of(&next)) catch {};
+    // 所有可失败操作都在替换 arena 前完成；失败时保留原配置。
+    term.setColors(vtcolors.of(&next)) catch |err| {
+        std.debug.print("config: 应用配色失败（{t}），保留原配置\n", .{err});
+        return false;
+    };
     term.setDefaultCursorStyle(@as(?config.CursorStyle, next.cursor_style orelse .block));
+
+    reload_arena.deinit();
+    reload_arena.* = next_arena;
+
+    // 1) 配色：term 已更新；其余每帧读取的全局在 arena 替换后更新。
     draw_bold_with_bright = next.colors_bold_bright;
     faint_enabled = next.colors_faint;
     faint_percent = @intFromFloat(std.math.clamp(next.colors_faint_opacity, 0.0, 1.0) * 100.0 + 0.5);
@@ -1355,10 +1419,11 @@ fn maybeReloadConfig(
 var out_dump: ?*anyopaque = null;
 
 /// conptyfix 的输出缓冲（比输入多几个 ESC[K]）。
-var fix_buf: [256 * 1024 + 4096]u8 = undefined;
+var fix_buf: [320 * 1024]u8 = undefined;
 /// conptyfix 的有状态修补器（跨块累积头部/文本）。
 var conpty_fix_fixer: conptyfix.Fixer = .{};
 var load_buf: [512 * 1024]u8 = undefined;
+var config_decode_buf: [768 * 1024]u8 = undefined;
 
 fn presentFrame(
     term: *vt.Wrapper,
@@ -1618,10 +1683,15 @@ fn dumpSnapshot(alloc: std.mem.Allocator, path: []const u8, term: *vt.Wrapper, b
 
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(alloc);
-    // 头部字段与 Linux 侧（app.zig::dumpSnapshot）逐字一致，e2e 按此断言。
+    // Windows 扩展 cursor_xy，供自动化断言“光标是否紧贴文本尾”；Linux 头部保持原格式。
+    var cursor_xy_buf: [32]u8 = undefined;
+    const cursor_xy = if (term.rs.cursor.viewport) |vp|
+        std.fmt.bufPrint(&cursor_xy_buf, "{d},{d}", .{ vp.x, vp.y }) catch "-1,-1"
+    else
+        "-1,-1";
     const header = std.fmt.allocPrint(
         alloc,
-        "# cols={d} rows={d} wide={d} spacer={d} alternate={} cursor={s} cursor_visible={d} bg={x:0>2}{x:0>2}{x:0>2} fg={x:0>2}{x:0>2}{x:0>2}\n",
+        "# cols={d} rows={d} wide={d} spacer={d} alternate={} cursor={s} cursor_visible={d} cursor_xy={s} bg={x:0>2}{x:0>2}{x:0>2} fg={x:0>2}{x:0>2}{x:0>2}\n",
         .{
             term.rs.cols,
             term.rs.rows,
@@ -1630,6 +1700,7 @@ fn dumpSnapshot(alloc: std.mem.Allocator, path: []const u8, term: *vt.Wrapper, b
             term.alternate(),
             @tagName(term.rs.cursor.visual_style),
             @intFromBool(term.rs.cursor.visible and blink_on),
+            cursor_xy,
             term.rs.colors.background.r,
             term.rs.colors.background.g,
             term.rs.colors.background.b,

@@ -81,6 +81,48 @@ else
   stop_instance reload-off
 fi
 
+echo "== C 非法配置与超长配置：保留旧配置且进程不崩溃 =="
+cfg_bg 334455 true
+rm -f "$(dump_file reload-errors)"
+start_instance reload-errors
+pid=$(instance_pid reload-errors)
+if [ -z "$pid" ]; then
+  echo "FAIL C 启动: 实例没起来"
+  FAIL=$((FAIL + 1))
+else
+  sleep 1
+  got=$(header_bg "$(dump_file reload-errors)")
+  assert_eq "C 初始配色" "334455" "$got"
+  # UTF-16 解码错误路径（非法代理）必须保留旧配置。
+  printf '\377\376\000\334' >"$CFG"
+  sleep 1.2
+  got=$(header_bg "$(dump_file reload-errors)")
+  assert_eq "C 非法编码保留旧配色" "334455" "$got"
+  pid2=$(instance_pid reload-errors)
+  if [ -n "$pid2" ] && [ "$pid2" = "$pid" ]; then
+    echo "PASS C 非法编码后进程存活"
+    PASS=$((PASS + 1))
+  else
+    echo "FAIL C 非法编码后进程退出"
+    FAIL=$((FAIL + 1))
+  fi
+  cfg_bg 334455 true
+  sleep 0.8
+  head -c 600000 /dev/zero | tr '\0' '#' >"$CFG"
+  sleep 1.2
+  got=$(header_bg "$(dump_file reload-errors)")
+  assert_eq "C 超长配置保留旧配色" "334455" "$got"
+  pid3=$(instance_pid reload-errors)
+  if [ -n "$pid3" ] && [ "$pid3" = "$pid" ]; then
+    echo "PASS C 超长配置后进程存活"
+    PASS=$((PASS + 1))
+  else
+    echo "FAIL C 超长配置后进程退出"
+    FAIL=$((FAIL + 1))
+  fi
+  stop_instance reload-errors
+fi
+
 echo
 echo "===== reload: PASS=$PASS FAIL=$FAIL ====="
 [ "$FAIL" -eq 0 ] || exit 1

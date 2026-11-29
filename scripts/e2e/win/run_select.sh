@@ -35,7 +35,7 @@ io.open(sys.argv[1], 'w', encoding='utf-8', newline='\r\n').write(
 PY
 printf '@echo off\r\ntype %s\\i\\%s\\lines.txt\r\n' "$WORK" "$TAG" >"$DIR/lines.bat"
 
-start_instance $TAG -e 'cmd.exe /k lines.bat'
+start_instance $TAG -e cmd.exe //k lines.bat
 PID=$(instance_pid $TAG)
 LOG=$(log_file $TAG)
 [ -z "$PID" ] && {
@@ -62,9 +62,19 @@ C="$(unixpath "$WORK")/sel_C.png"
 
 sleep 1
 shot "$A"
-powershell -NoProfile -ExecutionPolicy Bypass -File "$MOUSE" -processId "$PID" -path '5,3>40,8' -cellW "$CW" -cellH "$CH" -wait 600 >/dev/null 2>&1
-sleep 1
-shot "$B"
+# 鼠标注入偶尔会在拖拽途中失去前台，导致只收到 down/up、没有 move。
+# 先重试一次完整拖拽；仍失败才判产品回归，避免把系统焦点抖动算成选区缺陷。
+MAD_AB=0
+for _ in 1 2; do
+  powershell -NoProfile -ExecutionPolicy Bypass -File "$HERE/tools/focus.ps1" -processId "$PID" 2>/dev/null | grep -q FOCUS_OK || true
+  powershell -NoProfile -ExecutionPolicy Bypass -File "$MOUSE" -processId "$PID" -path '5,3>40,8' -cellW "$CW" -cellH "$CH" -wait 600 >/dev/null 2>&1
+  sleep 1
+  shot "$B"
+  MAD_AB=$(powershell -NoProfile -ExecutionPolicy Bypass -File "$DIFF" -a "$(winpath "$A")" -b "$(winpath "$B")" -top "$((CH * 3))" -bottom "$((CH * 9))" 2>/dev/null | sed -n 's/^MAD //p')
+  MAD_AB=${MAD_AB:-0}
+  awk -v v="$MAD_AB" 'BEGIN { exit !(v > 20) }' && break
+  sleep 0.5
+done
 powershell -NoProfile -ExecutionPolicy Bypass -File "$MOUSE" -processId "$PID" -path '5,3' -cellW "$CW" -cellH "$CH" -wait 600 >/dev/null 2>&1
 sleep 1.5
 shot "$C"

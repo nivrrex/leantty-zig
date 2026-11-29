@@ -726,23 +726,56 @@ pub fn setWatchPath(p: []const u8) void {
     watch_path = watch_buf[0..p.len];
 }
 
-pub fn decodeText(raw: []const u8) []const u8 {
+pub fn decodeText(raw: []const u8, out: []u8) ![]const u8 {
     if (raw.len >= 3 and raw[0] == 0xEF and raw[1] == 0xBB and raw[2] == 0xBF) return raw[3..];
     const utf16le = raw.len >= 2 and raw[0] == 0xFF and raw[1] == 0xFE;
     const utf16be = raw.len >= 2 and raw[0] == 0xFE and raw[1] == 0xFF;
     if (!utf16le and !utf16be) return raw;
-    const decode_state = struct {
-        var buf: [32768]u8 = undefined;
-    };
+    if ((raw.len - 2) % 2 != 0) return error.InvalidUtf16;
     var n: usize = 0;
     var i: usize = 2;
-    while (i + 1 < raw.len and n + 4 <= decode_state.buf.len) : (i += 2) {
-        const unit: u21 = if (utf16le)
-            @as(u21, raw[i]) | (@as(u21, raw[i + 1]) << 8)
+    while (i + 1 < raw.len) {
+        const unit: u16 = if (utf16le)
+            @as(u16, raw[i]) | (@as(u16, raw[i + 1]) << 8)
         else
-            (@as(u21, raw[i]) << 8) | @as(u21, raw[i + 1]);
+            (@as(u16, raw[i]) << 8) | @as(u16, raw[i + 1]);
+        i += 2;
         if (unit == 0) continue;
-        n += std.unicode.utf8Encode(unit, decode_state.buf[n..][0..4]) catch 0;
+        var cp: u21 = unit;
+        if (unit >= 0xD800 and unit <= 0xDBFF) {
+            if (i + 1 >= raw.len) return error.InvalidUtf16;
+            const lo: u16 = if (utf16le)
+                @as(u16, raw[i]) | (@as(u16, raw[i + 1]) << 8)
+            else
+                (@as(u16, raw[i]) << 8) | @as(u16, raw[i + 1]);
+            if (lo < 0xDC00 or lo > 0xDFFF) return error.InvalidUtf16;
+            cp = try std.unicode.utf16DecodeSurrogatePair(&.{ unit, lo });
+            i += 2;
+        } else if (unit >= 0xDC00 and unit <= 0xDFFF) {
+            return error.InvalidUtf16;
+        }
+        const needed: usize = if (cp <= 0x7F) 1 else if (cp <= 0x7FF) 2 else if (cp <= 0xFFFF) 3 else 4;
+        if (out.len - n < needed) return error.OutputTooSmall;
+        n += std.unicode.utf8Encode(cp, out[n..]) catch return error.InvalidUtf16;
     }
-    return decode_state.buf[0..n];
+    return out[0..n];
+}
+
+test "decodeText: UTF-16LE 代理对转为非 BMP UTF-8" {
+    const testing = std.testing;
+    const raw = [_]u8{ 0xFF, 0xFE, 0x3D, 0xD8, 0x00, 0xDE, 0x41, 0x00 };
+    var out: [16]u8 = undefined;
+    try testing.expectEqualStrings("😀A", try decodeText(&raw, &out));
+}
+
+test "decodeText: UTF-16BE 与输出不足/非法代理" {
+    const testing = std.testing;
+    const raw = [_]u8{ 0xFE, 0xFF, 0x00, 0x41, 0xD8, 0x00 };
+    var out: [16]u8 = undefined;
+    try testing.expectError(error.InvalidUtf16, decodeText(&raw, &out));
+    const odd = [_]u8{ 0xFF, 0xFE, 0x41 };
+    try testing.expectError(error.InvalidUtf16, decodeText(&odd, &out));
+    const short = [_]u8{ 0xFF, 0xFE, 0x3D, 0xD8, 0x00, 0xDE };
+    var tiny: [3]u8 = undefined;
+    try testing.expectError(error.OutputTooSmall, decodeText(&short, &tiny));
 }

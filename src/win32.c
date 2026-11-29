@@ -113,6 +113,7 @@ struct w32_ctx {
     int ime_px, ime_py;       /* 上次设置的候选窗位置（相同则不重复调用） */
     int ime_pos_valid;       /* 位置缓存是否已设置；(0,0) 是合法首格位置 */
     int swallow_ctrl;         /* 已被快捷键吃掉、需要丢弃的那个控制字符 */
+    int last_vk;              /* 最近一次非 IME 键的 VK，供 EV_CHAR 匹配单键绑定 */
     int ime_mute_echo;      /* IME 结果串已自行提交：丢弃随后的 WM_(IME_)CHAR 回声 */
     int mouse_down;       /* 当前按下的按钮（0 = 没有） */
     int tracking_leave;
@@ -327,7 +328,20 @@ void w32_drop_done(void *ctx) {
 
 static void push_event(struct w32_ctx *c, const w32_event *e) {
     int next = (c->q_tail + 1) % EVENT_QUEUE_LEN;
-    if (next == c->q_head) return; /* 队列满：丢弃，避免阻塞消息循环 */
+    if (next == c->q_head) {
+        if (e->type == W32_EV_MOUSE && e->action == W32_MOUSE_MOTION) {
+            int i = c->q_head;
+            while (i != c->q_tail) {
+                if (c->queue[i].type == W32_EV_MOUSE && c->queue[i].action == W32_MOUSE_MOTION) {
+                    c->queue[i] = *e; /* 队列满时合并连续移动，避免挤掉按键 */
+                    return;
+                }
+                i = (i + 1) % EVENT_QUEUE_LEN;
+            }
+        }
+        DBG("[win] event queue full: type=%d action=%d dropped\n", e->type, e->action);
+        return;
+    }
     c->queue[c->q_tail] = *e;
     c->q_tail = next;
 }
@@ -350,11 +364,15 @@ static void push_focus(struct w32_ctx *c, int on) {
     push_event(c, &e);
 }
 
+static unsigned int mod_state(const struct w32_ctx *c);
+
 static void push_char(struct w32_ctx *c, uint32_t cp) {
     w32_event e;
     memset(&e, 0, sizeof(e));
     e.type = W32_EV_CHAR;
     e.codepoint = cp;
+    e.vk = (unsigned int)c->last_vk;
+    e.state = mod_state(c);
     push_event(c, &e);
 }
 
@@ -469,13 +487,13 @@ static void build_font_index(font_index *ix) {
     if (FT_Init_FreeType(&lib) != 0) return;
     wchar_t dir[MAX_PATH];
     UINT n = GetWindowsDirectoryW(dir, MAX_PATH);
-    if (n > 0 && n < MAX_PATH) {
+    if (n > 0 && n < MAX_PATH && n + 7 < MAX_PATH) {
         wcscat(dir, L"\\Fonts");
         scan_font_dir(ix, lib, dir);
     }
     wchar_t adir[MAX_PATH];
     DWORD m = GetEnvironmentVariableW(L"LOCALAPPDATA", adir, MAX_PATH);
-    if (m > 0 && m < MAX_PATH) {
+    if (m > 0 && m < MAX_PATH && m + 24 < MAX_PATH) {
         wcscat(adir, L"\\Microsoft\\Windows\\Fonts");
         scan_font_dir(ix, lib, adir);
     }
@@ -1145,17 +1163,12 @@ static void request_write_stop(struct w32_ctx *c) {
     if (c->write_thread) CancelSynchronousIo(c->write_thread);
 }
 
-static void join_write_thread(struct w32_ctx *c) {
-    if (!c->write_initialized) return;
+static int join_write_thread(struct w32_ctx *c) {
+    if (!c->write_initialized) return 1;
     if (c->write_thread) {
         if (WaitForSingleObject(c->write_thread, 2000) != WAIT_OBJECT_0) {
-            /* 极端情况下写线程仍卡在驱动中。线程可能在修改队列时被终止，
-             * 因此不再遍历队列或删除锁；随进程退出由 OS 统一回收。 */
-            TerminateThread(c->write_thread, 1);
-            CloseHandle(c->write_thread);
-            c->write_thread = NULL;
-            c->write_initialized = 0;
-            return;
+            /* 不强杀可能持有 CRT/堆锁的线程。进程即将退出，保留 c 与队列由 OS 回收。 */
+            return 0;
         } else {
             EnterCriticalSection(&c->write_lock);
             free_write_queue_locked(c);
@@ -1168,6 +1181,7 @@ static void join_write_thread(struct w32_ctx *c) {
     c->write_ready = NULL;
     DeleteCriticalSection(&c->write_lock);
     c->write_initialized = 0;
+    return 1;
 }
 
 static void close_conpty(struct w32_ctx *c) {
@@ -1300,13 +1314,20 @@ int w32_spawn(void *ctx, const char *command_line, const char *cwd) {
 
     /* job：进程退出时连同子进程树一起回收，避免残留 cmd。 */
     c->job = CreateJobObjectW(NULL, NULL);
-    if (c->job) {
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jli;
-        memset(&jli, 0, sizeof(jli));
-        jli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(c->job, JobObjectExtendedLimitInformation, &jli,
-                                sizeof(jli));
-        AssignProcessToJobObject(c->job, c->pi.hProcess);
+    if (!c->job) {
+        TerminateProcess(c->pi.hProcess, 1);
+        rc = -5;
+        goto done;
+    }
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION jli;
+    memset(&jli, 0, sizeof(jli));
+    jli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(c->job, JobObjectExtendedLimitInformation, &jli, sizeof(jli)) ||
+        !AssignProcessToJobObject(c->job, c->pi.hProcess))
+    {
+        TerminateProcess(c->pi.hProcess, 1);
+        rc = -5;
+        goto done;
     }
 
     c->in_w = in_w;
@@ -1328,10 +1349,7 @@ done:
     if (in_w) CloseHandle(in_w);
     if (out_r) CloseHandle(out_r);
     if (out_w) CloseHandle(out_w);
-    if (rc != 0 && c->hpc) {
-        if (p_close_pc) p_close_pc(c->hpc);
-        c->hpc = NULL;
-    }
+    if (rc != 0) close_conpty(c);
     free(wcmd);
     free(wcwd);
     return rc;
@@ -1342,6 +1360,13 @@ int w32_read(void *ctx, char *buf, int cap) {
     if (!c || !c->out_r || cap <= 0) return 0;
     DWORD avail = 0;
     if (!PeekNamedPipe(c->out_r, NULL, 0, NULL, &avail, NULL)) {
+        DWORD pipe_error = GetLastError();
+        // 子进程退出时管道可能已进入 broken-pipe 状态，但仍有少量缓冲输出。
+        // 只对 EOF 类错误尝试补读；其它错误不阻塞 UI 线程。
+        if (pipe_error == ERROR_BROKEN_PIPE) {
+            DWORD got = 0;
+            if (ReadFile(c->out_r, buf, (DWORD)cap, &got, NULL) && got > 0) return (int)got;
+        }
         c->alive = 0;
         return -1;
     }
@@ -1844,6 +1869,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             DBG("[win] mod down vk=%02X track=%u\n", (unsigned)wp, c->mod_track);
             return 0;
         }
+        if (!c->ime_composing) c->last_vk = (int)wp;
         /* 按下的键已交给终端：不再走系统菜单/默认处理，避免提示音。 */
         if (handle_keydown(c, wp)) return 0;
         return DefWindowProcW(hwnd, msg, wp, lp);
@@ -1884,6 +1910,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_IME_STARTCOMPOSITION:
         DBG("[win] ime start\n");
         c->ime_composing = 1;
+        c->last_vk = 0; /* IME 结果不得命中普通单键绑定 */
         position_ime(c);
         return 0;
 
@@ -2103,8 +2130,14 @@ void w32_close(void *ctx) {
     struct w32_ctx *c = (struct w32_ctx *)ctx;
     if (!c) return;
     request_write_stop(c);
+    if (!join_write_thread(c)) {
+        /* 写线程未退出：不能释放它可能访问的 c/队列/句柄。主进程随后退出，OS 统一回收。 */
+        if (c->hwnd) DestroyWindow(c->hwnd);
+        if (c->trace) fclose(c->trace);
+        if (g_clip_ctx == c) g_clip_ctx = NULL;
+        return;
+    }
     close_conpty(c);
-    join_write_thread(c);
     c->in_w = NULL;
     free_glyphs(c);
     destroy_buffer(c);
@@ -2275,10 +2308,15 @@ int w32_file_exists(const char *path) {
 }
 
 int w32_read_file(const char *path, char *buf, int cap) {
+    if (!path || !buf || cap <= 0) return -1;
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
-    size_t n = fread(buf, 1, (size_t)(cap > 0 ? cap - 1 : 0), f);
+    size_t n = fread(buf, 1, (size_t)cap - 1, f);
+    int extra = fgetc(f);
+    int read_error = ferror(f);
     fclose(f);
-    if (cap > 0) buf[n] = 0;
+    if (read_error) return -1;
+    if (extra != EOF) return -2; /* 文件超过调用方缓冲，明确拒绝而不是静默截断 */
+    buf[n] = 0;
     return (int)n;
 }

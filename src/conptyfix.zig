@@ -1,182 +1,380 @@
-//! ConPTY 行重写补丁：修"Tab 补全后上一轮长名字的尾巴留在屏幕上"。
+//! ConPTY 行重写补丁：修 cmd 补全重画输入行时的残留尾巴与宽字符光标错位。
 //!
-//! 现象与根因（用 `LEANTTY_OUT_DUMP` 抓到的两份真实字节复现，1317 / 11146 字节）：
-//! cmd 的补全由 cmd 自己重画输入行，ConPTY 把这段重画转成 VT 发给宿主，实测有两种惯用式：
+//! A: ESC[25l CUP ESC[?25h [ESC[25l] 文本 [补空] CUP ESC[?25h
+//! B: CUP ESC7 CUP ESC[0m 补空 ESC8 文本
 //!
-//! A（带光标显隐）：
-//! ```text
-//! ESC[25l ESC[2;<n>H ESC[?25h ESC[25l <文本> [空格...] ESC[2;<m>H ESC[?25h
-//! ```
-//! B（存/恢复光标 + 空格擦除）：
-//! ```text
-//! ESC[2;<n>H ESC7 ESC[2;<n>H ESC[0m <空格...> ESC8 <文本>
-//! ```
-//!
-//! 两种都**擦不干净**：擦除用的格数比需要的少（实测差 5 格；像是把"格差"又按宽字符
-//! 2 格折算了一次）。终端按字节流渲染是对的——把抓包在 Linux 上 `-e /bin/cat` 重放，
-//! 同一份字节就能复现残留。
-//!
-//! 补丁：识别这两种惯用式，仅在存在明确擦除尝试时于**文本之后**补 `ESC[K`：
-//! 惯用式 B 自带空格擦除，惯用式 A 要求文本以空格结尾。普通行重写不会被误擦。
-//!
-//! 实现是**有状态**的：ConPTY 的输出按块到达（每次 read 16 KiB），惯用式与文本都可能
-//! 被切在块边界上，所以头部与文本各自可以跨块累积（见 `Fixer`）。
+//! 已确认的头部流式输出，不缓冲任意长度补空串；完整 CUP 立即发送，避免块尾
+//! CUP 被当作潜在 B 头挂起而让光标停在上一列。
 
 const std = @import("std");
 const gh = @import("ghostty-vt");
 
 const HIDE = "\x1b[25l";
 const SHOW = "\x1b[?25h";
-/// 挂起文本的上限：超过就直接发出（宁可少擦一次，也不无限吃内存）。
-const MAX_PENDING = 4096;
+const SGR0 = "\x1b[0m";
+const SAVE = "\x1b7";
+const RESTORE = "\x1b8";
+const MAX_PENDING = 64 * 1024;
+const MAX_SCAN = 64;
+
+const Cup = struct { row: usize, col: usize };
 
 pub const Fixer = struct {
-    /// 是否纠正 ConPTY 给的"输入行光标列"（`LEANTTY_CONPTY_CURSOR_FIX=1` 开启）。
-    /// 见下面 `textMetrics()` 的说明：ConPTY 在某些路径里按**字符数**算光标列，
-    /// 含中文时每行差"宽字符个数"格，表现为"删几个字后光标和文字之间出现空隙"。
     cursor_fix: bool = false,
-    state: enum { idle, hdr, text } = .idle,
-    /// 正在累积的候选头部（idle 时遇到 ESC 开始攒，攒够/攒废即判定）。
-    scan: [96]u8 = undefined,
+    erase_fix: bool = true,
+    state: enum {
+        idle,
+        seq,
+        a_cup,
+        after_cup,
+        a_text_start,
+        b_cup,
+        b_sgr,
+        b_spaces,
+        b_restore,
+        text,
+        text_overflow,
+        b_text,
+        b_text_overflow,
+    } = .idle,
+    scan: [MAX_SCAN]u8 = undefined,
     scan_len: usize = 0,
-    /// 已确认的头部（A 或 B），等文本到齐后与文本一起发出。
-    hdr: [96]u8 = undefined,
-    hdr_len: usize = 0,
-    /// 惯用式后面的文本（行重写的新内容）。
     pend: [MAX_PENDING]u8 = undefined,
     pend_len: usize = 0,
-    /// 文本开始前，先攒几个字节判断是不是可选的尾部 `ESC[25l`（可能跨块）。
-    hold: [HIDE.len]u8 = undefined,
-    hold_len: usize = 0,
-    /// 行首列（惯用式里的 CUP 列号），用于纠正 ConPTY 的光标列。
+    start_row: usize = 0,
     start_col: usize = 0,
-    /// 刚发完一次行重写：接下来若出现 `ESC[2;<m>H`，按"真实格数"纠正 m。
     await_cursor: bool = false,
-    /// 该次重写文本的（格数, 字符数）。
-    text_cells: usize = 0,
     text_chars: usize = 0,
-    /// 只有惯用式 B 的空格擦除或文本末尾空格才允许补 ESC[K。
+    text_cells: usize = 0,
     erase_intent: bool = false,
+    a_pending: bool = false,
 
-    /// 喂一块数据，返回要立刻交给终端解析的字节（写进 `out`）。
-    pub fn feed(self: *Fixer, in: []const u8, out: []u8) []const u8 {
+    /// 输出缓冲不足时返回错误且不修改状态。最坏增量为输入 + 挂起文本 + 序列修正余量。
+    pub fn feed(self: *Fixer, in: []const u8, out: []u8) ![]const u8 {
+        const need = in.len + self.pend_len + self.scan_len + 16;
+        if (out.len < need) return error.OutputTooSmall;
         var o: usize = 0;
         var i: usize = 0;
         while (i < in.len) {
             const b = in[i];
             switch (self.state) {
                 .idle => {
+                    self.a_pending = false;
                     if (b == 0x1b) {
                         self.scan[0] = b;
                         self.scan_len = 1;
-                        self.state = .hdr;
-                        i += 1;
-                        continue;
+                        self.state = .seq;
+                    } else {
+                        out[o] = b;
+                        o += 1;
                     }
-                    if (o >= out.len) break;
-                    out[o] = b;
-                    o += 1;
                     i += 1;
                 },
-                .hdr => {
-                    if (self.scan_len < self.scan.len) {
-                        self.scan[self.scan_len] = b;
-                        self.scan_len += 1;
-                    }
-                    const cand = self.scan[0..self.scan_len];
-                    if (self.cursor_fix and self.await_cursor) {
-                        if (cupColumn(cand)) |col| {
-                            const want = self.start_col + self.text_cells;
-                            const naive = self.start_col + self.text_chars;
-                            const use = if (col == naive and self.text_cells > self.text_chars) want else col;
-                            const txt = std.fmt.bufPrint(out[o..], "\x1b[2;{d}H", .{use}) catch "";
-                            o += txt.len;
-                            self.await_cursor = false;
-                            self.scan_len = 0;
-                            self.state = .idle;
-                            i += 1;
-                            continue;
-                        }
-                    }
-                    var matched: ?usize = null;
-                    var erase_intent = false;
-                    if (matchA(cand)) |hdr_len| {
-                        matched = hdr_len;
-                    } else if (matchB(cand)) |hdr_len| {
-                        matched = hdr_len;
-                        erase_intent = true;
-                    }
-                    if (matched) |hdr_len| {
-                        @memcpy(self.hdr[0..hdr_len], cand[0..hdr_len]);
-                        self.hdr_len = hdr_len;
-                        self.start_col = headerCol(cand[0..hdr_len]);
-                        self.pend_len = 0;
-                        self.scan_len = 0;
-                        self.erase_intent = erase_intent;
-                        self.state = .text;
-                        i += 1;
-                        continue;
-                    }
-                    if (!isHeaderPrefix(cand)) {
-                        // 不是惯用式：把这几个字节原样发出
-                        if (o + cand.len <= out.len) {
-                            @memcpy(out[o..][0..cand.len], cand);
-                            o += cand.len;
-                        }
+                .seq => {
+                    if (self.scan_len == self.scan.len) {
+                        @memcpy(out[o..][0..self.scan_len], self.scan[0..self.scan_len]);
+                        o += self.scan_len;
                         self.scan_len = 0;
                         self.state = .idle;
                         self.await_cursor = false;
+                        continue;
                     }
+                    self.scan[self.scan_len] = b;
+                    self.scan_len += 1;
                     i += 1;
-                },
-                .text => {
-                    // 头部匹配时末尾的 `ESC[25l` 可能还没到（它是可选的）：
-                    // 文本尚未开始、接下来正好是它 → 并进头部，继续等文本。
-                    // 逐字节喂时它也会被切开，所以用 hold 攒够再判断。
-                    if (self.pend_len == 0) {
-                        if (self.hold_len < HIDE.len and
-                            std.mem.startsWith(u8, HIDE[self.hold_len..], in[i .. i + 1]))
-                        {
-                            self.hold[self.hold_len] = b;
-                            self.hold_len += 1;
-                            i += 1;
-                            if (self.hold_len == HIDE.len) {
-                                @memcpy(self.hdr[self.hdr_len..][0..HIDE.len], self.hold[0..HIDE.len]);
-                                self.hdr_len += HIDE.len;
-                                self.hold_len = 0;
-                            }
-                            continue;
-                        }
-                        if (self.hold_len > 0) {
-                            @memcpy(self.pend[self.pend_len..][0..self.hold_len], self.hold[0..self.hold_len]);
-                            self.pend_len += self.hold_len;
-                            self.hold_len = 0;
+                    const cand = self.scan[0..self.scan_len];
+                    if (self.await_cursor) {
+                        if (parseCup(cand)) |cup| {
+                            o += try self.emitCup(out[o..], cup);
+                            self.await_cursor = false;
+                            self.scan_len = 0;
+                            self.a_pending = false;
+                            // 下一个 CUP 可能是紧邻的新 B 重写头，而不是最终光标定位。
+                            // 保留 after_cup 观察 ESC7，避免把连续 Tab 补全误判成普通光标。
+                            self.state = .after_cup;
                             continue;
                         }
                     }
-                    const is_text = b != 0x1b and b >= 0x20;
-                    if (is_text) {
-                        if (b == ' ' and self.pend_len + 1 == self.pend.len) self.erase_intent = true;
+                    if (std.mem.eql(u8, cand, HIDE)) {
+                        @memcpy(out[o..][0..HIDE.len], cand);
+                        o += HIDE.len;
+                        self.scan_len = 0;
+                        self.await_cursor = false;
+                        self.a_pending = true;
+                        self.state = .a_cup;
+                    } else if (parseCup(cand)) |cup| {
+                        o += try self.emitCup(out[o..], cup);
+                        self.start_row = cup.row;
+                        self.start_col = cup.col;
+                        self.scan_len = 0;
+                        self.await_cursor = false;
+                        self.a_pending = false;
+                        self.state = .after_cup;
+                    } else if (!couldBeSeq(cand)) {
+                        @memcpy(out[o..][0..cand.len], cand);
+                        o += cand.len;
+                        self.scan_len = 0;
+                        self.await_cursor = false;
+                        self.state = .idle;
+                    }
+                },
+                .a_cup, .b_cup => {
+                    if (b != 0x1b and self.scan_len == 0) {
+                        out[o] = b;
+                        o += 1;
+                        i += 1;
+                        self.state = .idle;
+                        continue;
+                    }
+                    if (self.scan_len == 0) {
+                        self.scan[0] = b;
+                        self.scan_len = 1;
+                        i += 1;
+                        continue;
+                    }
+                    self.scan[self.scan_len] = b;
+                    self.scan_len += 1;
+                    i += 1;
+                    const cand = self.scan[0..self.scan_len];
+                    if (parseCup(cand)) |cup| {
+                        o += try self.emitCup(out[o..], cup);
+                        self.scan_len = 0;
+                        if (self.state == .a_cup) {
+                            self.start_row = cup.row;
+                            self.start_col = cup.col;
+                            self.erase_intent = false;
+                            self.a_pending = true;
+                            self.state = .after_cup;
+                        } else if (cup.row == self.start_row and cup.col == self.start_col) {
+                            self.state = .b_sgr;
+                        } else {
+                            // 不是 ConPTY 的原位擦除惯用式：保留字节，不进入修补路径。
+                            self.state = .idle;
+                        }
+                    } else if (!cupPrefix(cand)) {
+                        @memcpy(out[o..][0..cand.len], cand);
+                        o += cand.len;
+                        self.scan_len = 0;
+                        self.state = .idle;
+                    }
+                },
+                .after_cup => {
+                    if (b != 0x1b and self.scan_len == 0) {
+                        out[o] = b;
+                        o += 1;
+                        i += 1;
+                        self.state = .idle;
+                        continue;
+                    }
+                    if (self.scan_len == 0) {
+                        self.scan[0] = b;
+                        self.scan_len = 1;
+                        i += 1;
+                        continue;
+                    }
+                    self.scan[self.scan_len] = b;
+                    self.scan_len += 1;
+                    i += 1;
+                    const cand = self.scan[0..self.scan_len];
+                    if (std.mem.eql(u8, cand, SHOW)) {
+                        @memcpy(out[o..][0..SHOW.len], cand);
+                        o += SHOW.len;
+                        self.scan_len = 0;
+                        if (self.a_pending) {
+                            self.pend_len = 0;
+                            self.state = .a_text_start;
+                        } else {
+                            self.state = .idle;
+                        }
+                        self.a_pending = false;
+                    } else if (std.mem.eql(u8, cand, SAVE)) {
+                        @memcpy(out[o..][0..SAVE.len], cand);
+                        o += SAVE.len;
+                        self.scan_len = 0;
+                        self.state = .b_cup;
+                    } else if (!std.mem.startsWith(u8, SHOW, cand) and !std.mem.startsWith(u8, SAVE, cand)) {
+                        @memcpy(out[o..][0..cand.len], cand);
+                        o += cand.len;
+                        self.scan_len = 0;
+                        self.state = .idle;
+                    }
+                },
+                .a_text_start => {
+                    if (b != 0x1b and self.scan_len == 0) {
+                        self.state = .text;
+                        continue;
+                    }
+                    if (self.scan_len == 0) {
+                        self.scan[0] = b;
+                        self.scan_len = 1;
+                        i += 1;
+                        continue;
+                    }
+                    self.scan[self.scan_len] = b;
+                    self.scan_len += 1;
+                    i += 1;
+                    const cand = self.scan[0..self.scan_len];
+                    if (std.mem.eql(u8, cand, HIDE)) {
+                        @memcpy(out[o..][0..HIDE.len], cand);
+                        o += HIDE.len;
+                        self.scan_len = 0;
+                        self.state = .text;
+                    } else if (!std.mem.startsWith(u8, HIDE, cand)) {
+                        @memcpy(out[o..][0..cand.len], cand);
+                        o += cand.len;
+                        self.scan_len = 0;
+                        self.state = .idle;
+                    }
+                },
+                .b_sgr => {
+                    if (b != 0x1b and self.scan_len == 0) {
+                        out[o] = b;
+                        o += 1;
+                        i += 1;
+                        self.state = .idle;
+                        continue;
+                    }
+                    if (self.scan_len == 0) {
+                        self.scan[0] = b;
+                        self.scan_len = 1;
+                        i += 1;
+                        continue;
+                    }
+                    self.scan[self.scan_len] = b;
+                    self.scan_len += 1;
+                    i += 1;
+                    const cand = self.scan[0..self.scan_len];
+                    if (std.mem.eql(u8, cand, SGR0)) {
+                        @memcpy(out[o..][0..SGR0.len], cand);
+                        o += SGR0.len;
+                        self.scan_len = 0;
+                        self.erase_intent = true;
+                        self.state = .b_spaces;
+                    } else if (!std.mem.startsWith(u8, SGR0, cand)) {
+                        @memcpy(out[o..][0..cand.len], cand);
+                        o += cand.len;
+                        self.scan_len = 0;
+                        self.state = .idle;
+                    }
+                },
+                .b_spaces => {
+                    if (b == ' ') {
+                        out[o] = b;
+                        o += 1;
+                        i += 1;
+                    } else if (b == 0x1b) {
+                        self.scan[0] = b;
+                        self.scan_len = 1;
+                        self.state = .b_restore;
+                        i += 1;
+                    } else {
+                        self.state = .idle;
+                    }
+                },
+                .b_restore => {
+                    self.scan[self.scan_len] = b;
+                    self.scan_len += 1;
+                    i += 1;
+                    const cand = self.scan[0..self.scan_len];
+                    if (std.mem.eql(u8, cand, RESTORE)) {
+                        @memcpy(out[o..][0..RESTORE.len], cand);
+                        o += RESTORE.len;
+                        self.scan_len = 0;
+                        self.state = .b_text;
+                    } else if (!std.mem.startsWith(u8, RESTORE, cand)) {
+                        @memcpy(out[o..][0..cand.len], cand);
+                        o += cand.len;
+                        self.scan_len = 0;
+                        self.state = .idle;
+                    }
+                },
+                .text, .text_overflow, .b_text, .b_text_overflow => {
+                    if (b != 0x1b and b >= 0x20) {
+                        if (self.state == .text_overflow or self.state == .b_text_overflow) {
+                            out[o] = b;
+                            o += 1;
+                            i += 1;
+                            continue;
+                        }
                         self.pend[self.pend_len] = b;
                         self.pend_len += 1;
                         i += 1;
-                        if (self.pend_len >= self.pend.len) {
-                            o = self.emitPending(out, o, false);
+                        if (self.pend_len == self.pend.len) {
+                            @memcpy(out[o..][0..self.pend_len], self.pend[0..self.pend_len]);
+                            o += self.pend_len;
+                            self.pend_len = 0;
+                            self.await_cursor = false;
+                            self.state = if (self.state == .b_text) .b_text_overflow else .text_overflow;
                         }
                         continue;
                     }
-                    // 文本结束：只有下一个是 ESC（序列边界）时才补擦除
-                    self.textMetrics();
-                    o = self.emitPending(out, o, b == 0x1b);
+                    if (self.state == .text or self.state == .b_text) {
+                        self.textMetrics();
+                        o = self.emitPending(out, o, b == 0x1b and self.erase_fix);
+                        // B 式后面若紧跟 CUP，它是下一轮补全头，不是本行最终光标。
+                        self.await_cursor = b == 0x1b and self.cursor_fix and self.state == .text;
+                    }
                     self.state = .idle;
-                    // 当前字节回到 idle 重新处理
                 },
             }
         }
         return out[0..o];
     }
 
-    /// 统计刚画出的文本有多少**格**与多少**字符**（宽字符按 2 格）。
+    fn emitCup(self: *Fixer, out: []u8, cup: Cup) !usize {
+        const col = if (self.await_cursor and cup.row == self.start_row and
+            cup.col == self.start_col + self.text_chars and self.text_cells > self.text_chars)
+            self.start_col + self.text_cells
+        else
+            cup.col;
+        return (try std.fmt.bufPrint(out, "\x1b[{d};{d}H", .{ cup.row, col })).len;
+    }
+
+    /// 每个 ConPTY read 结束后调用：B 式文本没有终止序列，必须立即显示并清尾，
+    /// 否则要等下一次按键才出现，用户会看到“只擦了旧名、没显示新名”的脏屏。
+    pub fn flushPending(self: *Fixer, out: []u8) ![]const u8 {
+        if (self.state != .b_text or self.pend_len == 0) return out[0..0];
+        // 不能把 ESC[K 插进被 read 边界截断的 UTF-8 字符中间。
+        const safe = completeUtf8Prefix(self.pend[0..self.pend_len]);
+        if (safe == 0) return out[0..0];
+        if (out.len < safe + 3) return error.OutputTooSmall;
+        const o = self.emitPendingRange(out, 0, 0, safe, self.erase_fix);
+        if (safe < self.pend_len) {
+            const rest = self.pend_len - safe;
+            @memmove(self.pend[0..rest], self.pend[safe..][0..rest]);
+            self.pend_len = rest;
+        } else {
+            self.pend_len = 0;
+        }
+        return out[0..o];
+    }
+
+    pub fn flush(self: *Fixer, out: []u8) ![]const u8 {
+        const need = self.pend_len + self.scan_len + 3;
+        if (out.len < need) return error.OutputTooSmall;
+        var o: usize = 0;
+        if (self.state == .text) {
+            o = self.emitPending(out, o, false);
+        } else if (self.state == .b_text) {
+            // 进程结束：若末尾 UTF-8 不完整，原样输出，避免在字节中间插入控制序列。
+            const safe = completeUtf8Prefix(self.pend[0..self.pend_len]);
+            o = self.emitPendingRange(out, o, 0, safe, safe == self.pend_len and self.erase_fix);
+            if (safe < self.pend_len) {
+                const rest = self.pend_len - safe;
+                @memcpy(out[o..][0..rest], self.pend[safe..][0..rest]);
+                o += rest;
+            }
+            self.pend_len = 0;
+        } else if (self.scan_len > 0) {
+            @memcpy(out[o..][0..self.scan_len], self.scan[0..self.scan_len]);
+            o += self.scan_len;
+            self.scan_len = 0;
+        }
+        self.state = .idle;
+        self.await_cursor = false;
+        return out[0..o];
+    }
+
     fn textMetrics(self: *Fixer) void {
         var cps: [MAX_PENDING]u21 = undefined;
         var n: usize = 0;
@@ -191,192 +389,117 @@ pub const Fixer = struct {
             n += 1;
             i += if (len == 0) 1 else len;
         }
+        var end = n;
+        while (end > 0 and cps[end - 1] == ' ') end -= 1;
         var cells: usize = 0;
         i = 0;
-        while (i < n) {
-            const cluster = gh.unicode.graphemeWidth(u21, cps[i..n]);
+        while (i < end) {
+            const cluster = gh.unicode.graphemeWidth(u21, cps[i..end]);
             cells += cluster.width;
             i += cluster.len;
         }
-        self.text_chars = n;
-        if (t.len > 0 and t[t.len - 1] == ' ') self.erase_intent = true;
+        self.text_chars = end;
         self.text_cells = cells;
-        self.await_cursor = true;
+        if (end < n) self.erase_intent = true;
     }
 
     fn emitPending(self: *Fixer, out: []u8, o_in: usize, add_erase: bool) usize {
-        var o = o_in;
-        if (self.hold_len > 0) {
-            if (o + self.hold_len <= out.len) {
-                @memcpy(out[o..][0..self.hold_len], self.hold[0..self.hold_len]);
-                o += self.hold_len;
-            }
-            self.hold_len = 0;
-        }
-        if (o + self.hdr_len <= out.len) {
-            @memcpy(out[o..][0..self.hdr_len], self.hdr[0..self.hdr_len]);
-            o += self.hdr_len;
-        }
-        if (o + self.pend_len <= out.len) {
-            @memcpy(out[o..][0..self.pend_len], self.pend[0..self.pend_len]);
-            o += self.pend_len;
-        }
-        if (add_erase and self.erase_intent and self.pend_len > 0 and o + 3 <= out.len) {
-            @memcpy(out[o..][0..3], "\x1b[K");
-            o += 3;
-        }
-        self.hdr_len = 0;
+        const o = self.emitPendingRange(out, o_in, 0, self.pend_len, add_erase);
         self.pend_len = 0;
-        self.scan_len = 0;
         return o;
     }
 
-    /// 进程结束时把还挂着的字节发出去（不补 ESC[K]）。
-    pub fn flush(self: *Fixer, out: []u8) []const u8 {
-        var o: usize = 0;
-        if (self.state == .text) o = self.emitPending(out, o, false) else if (self.scan_len > 0) {
-            // 半截头部：原样吐出，别丢字节
-            if (self.scan_len <= out.len) {
-                @memcpy(out[0..self.scan_len], self.scan[0..self.scan_len]);
-                o = self.scan_len;
-            }
-            self.scan_len = 0;
+    fn emitPendingRange(self: *Fixer, out: []u8, o_in: usize, start: usize, end: usize, add_erase: bool) usize {
+        var o = o_in;
+        const len = end - start;
+        @memcpy(out[o..][0..len], self.pend[start..end]);
+        o += len;
+        if (add_erase and self.erase_intent and len > 0) {
+            @memcpy(out[o..][0..3], "\x1b[K");
+            o += 3;
         }
-        self.state = .idle;
-        return out[0..o];
+        return o;
     }
 };
 
-/// `s` 是否是惯用式 A/B 头部的前缀（用于跨块攒头部）。
-fn isHeaderPrefix(s: []const u8) bool {
-    // 还在 HIDE 内部：算前缀
-    if (std.mem.startsWith(u8, HIDE, s)) return true;
-    // 短输入还要考虑"直接以 CUP 开头"（惯用式 B）：此时 s 已经和 HIDE 分岔了
-    if (s.len <= HIDE.len) return cupPrefix(s);
-    if (std.mem.startsWith(u8, s, HIDE)) return isCupPrefixOrAfter(s[HIDE.len..]);
-    return isCupPrefixOrAfter(s);
+fn completeUtf8Prefix(bytes: []const u8) usize {
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch 1;
+        if (i + len > bytes.len) break;
+        _ = std.unicode.utf8Decode(bytes[i..][0..len]) catch {
+            i += 1;
+            continue;
+        };
+        i += len;
+    }
+    return i;
 }
 
-fn isCupPrefixOrAfter(s: []const u8) bool {
-    // CUP(2;n) 前缀（攒到一半）
-    if (cupPrefix(s)) return true;
-    const n1 = cup(s) orelse return false;
-    if (n1 == 0) return false;
-    const rest = s[n1..];
-    // 惯用式 B：CUP 之后是 `ESC7` …
-    if (std.mem.startsWith(u8, rest, "\x1b7") or std.mem.startsWith(u8, "\x1b7", rest)) {
-        if (rest.len <= 2) return true;
-        const r3 = rest[2..];
-        if (cupPrefix(r3)) return true;
-        const n2 = cup(r3) orelse return false;
-        if (n2 == 0) return false;
-        return isBAfterSgr(r3[n2..]);
-    }
-    // 惯用式 A：CUP 之后是 `ESC[?25h` …
-    if (std.mem.startsWith(u8, rest, SHOW) or std.mem.startsWith(u8, SHOW, rest)) {
-        if (rest.len <= SHOW.len) return true;
-        const r2 = rest[SHOW.len..];
-        return r2.len <= HIDE.len and std.mem.startsWith(u8, HIDE, r2);
-    }
-    return false;
-}
-
-/// 惯用式 B 里 `ESC[0m` 之后的部分：空格串 + `ESC8`（可只到一半）。
-fn isBAfterSgr(s: []const u8) bool {
-    const sgr = "\x1b[0m";
-    if (s.len <= sgr.len) return std.mem.startsWith(u8, sgr, s);
-    if (!std.mem.startsWith(u8, s, sgr)) return false;
-    var i: usize = sgr.len;
-    while (i < s.len and s[i] == ' ') i += 1;
-    const rest = s[i..];
-    if (rest.len <= 2) return std.mem.startsWith(u8, "\x1b8", rest);
-    return false;
+fn couldBeSeq(s: []const u8) bool {
+    return std.mem.startsWith(u8, HIDE, s) or cupPrefix(s);
 }
 
 fn cupPrefix(s: []const u8) bool {
-    const pat = "\x1b[2;";
-    if (s.len <= pat.len) return std.mem.startsWith(u8, pat, s);
-    if (!std.mem.startsWith(u8, s, pat)) return false;
-    var i: usize = pat.len;
-    const digits_start = i;
-    while (i < s.len and s[i] >= '0' and s[i] <= '9') i += 1;
-    if (i >= s.len) return i > digits_start;
-    if (s[i] != 'H') return false;
-    return i + 1 == s.len;
-}
-
-/// 惯用式 A：`ESC[25l ESC[2;<n>H ESC[?25h [ESC[25l]`，返回头部长度。
-fn matchA(s: []const u8) ?usize {
-    if (!std.mem.startsWith(u8, s, HIDE)) return null;
-    var i: usize = HIDE.len;
-    const n = cup(s[i..]) orelse return null;
-    if (n == 0) return null; // 必须是第 2 行
-    i += n;
-    if (!std.mem.startsWith(u8, s[i..], SHOW)) return null;
-    i += SHOW.len;
-    if (std.mem.startsWith(u8, s[i..], HIDE)) i += HIDE.len; // 末尾可省略
-    return i;
-}
-
-/// 惯用式 B：`ESC[2;<n>H ESC7 ESC[2;<n>H ESC[0m <空格...> ESC8`，返回头部长度（含 ESC8）。
-fn matchB(s: []const u8) ?usize {
-    const n1 = cup(s) orelse return null;
-    if (n1 == 0) return null;
-    var i = n1;
-    if (!std.mem.startsWith(u8, s[i..], "\x1b7")) return null;
-    i += 2;
-    const n2 = cup(s[i..]) orelse return null;
-    if (n2 == 0) return null;
-    i += n2;
-    if (!std.mem.startsWith(u8, s[i..], "\x1b[0m")) return null;
-    i += 4;
-    while (i < s.len and s[i] == ' ') i += 1; // 擦除用的空格
-    if (!std.mem.startsWith(u8, s[i..], "\x1b8")) return null;
-    return i + 2;
-}
-
-/// 匹配 `ESC[2;<n>H`：返回长度；0 表示"是 CUP 但不是第 2 行"（ConPTY 重画输入行的固定行号）。
-fn cup(s: []const u8) ?usize {
-    if (!std.mem.startsWith(u8, s, "\x1b[")) return null;
+    if (s.len == 0 or s[0] != 0x1b) return false;
+    if (s.len == 1) return true;
+    if (s[1] != '[') return false;
+    if (s.len == 2) return true;
     var i: usize = 2;
     const row_start = i;
-    while (i < s.len and s[i] >= '0' and s[i] <= '9') i += 1;
-    if (i == row_start) return null;
-    const row = s[row_start..i];
-    if (i >= s.len or s[i] != ';') return null;
+    while (i < s.len and std.ascii.isDigit(s[i])) i += 1;
+    if (i == s.len) return i > row_start;
+    if (s[i] != ';') return false;
+    i += 1;
+    while (i < s.len and std.ascii.isDigit(s[i])) i += 1;
+    if (i == s.len) return true;
+    return s[i] == 'H' and i + 1 == s.len;
+}
+
+fn parseCup(s: []const u8) ?Cup {
+    if (s.len < 2 or s[0] != 0x1b or s[1] != '[') return null;
+    var i: usize = 2;
+    const row_start = i;
+    var row: usize = 0;
+    while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) {
+        row = row * 10 + (s[i] - '0');
+        if (row > 1_000_000) return null;
+    }
+    if (i == row_start or i >= s.len or s[i] != ';') return null;
     i += 1;
     const col_start = i;
-    while (i < s.len and s[i] >= '0' and s[i] <= '9') i += 1;
-    if (i == col_start) return null;
-    if (i >= s.len or s[i] != 'H') return null;
-    i += 1;
-    if (!std.mem.eql(u8, row, "2")) return 0;
-    return i;
+    var col: usize = 0;
+    while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) {
+        col = col * 10 + (s[i] - '0');
+        if (col > 1_000_000) return null;
+    }
+    if (i == col_start or i >= s.len or s[i] != 'H') return null;
+    if (row == 0 or col == 0) return null;
+    return .{ .row = row, .col = col };
 }
 
 // ---------------------------------------------------------------------------
 // 单测
 // ---------------------------------------------------------------------------
 
-fn applyAll(stream: []const u8, out: []u8) []const u8 {
+fn applyAll(stream: []const u8, out: []u8) ![]const u8 {
     var f: Fixer = .{};
-    const a = f.feed(stream, out);
-    const b = f.flush(out[a.len..]);
+    const a = try f.feed(stream, out);
+    const b = try f.flush(out[a.len..]);
     return out[0 .. a.len + b.len];
 }
 
-/// 逐字节喂（最坏的块边界），结果必须和整块喂一致。
-fn applyBytewise(stream: []const u8, out: []u8) []const u8 {
+fn applyBytewise(stream: []const u8, out: []u8) ![]const u8 {
     var f: Fixer = .{};
-    var tmp: [512]u8 = undefined;
+    var tmp: [MAX_PENDING + MAX_SCAN + 16]u8 = undefined;
     var total: usize = 0;
     var i: usize = 0;
     while (i < stream.len) : (i += 1) {
-        const part = f.feed(stream[i .. i + 1], tmp[0..]);
+        const part = try f.feed(stream[i .. i + 1], tmp[0..]);
         @memcpy(out[total..][0..part.len], part);
         total += part.len;
     }
-    const tail = f.flush(tmp[0..]);
+    const tail = try f.flush(tmp[0..]);
     @memcpy(out[total..][0..tail.len], tail);
     total += tail.len;
     return out[0..total];
@@ -388,141 +511,186 @@ test "惯用式 A：文本后补 ESC[K" {
     const in = "\x1b[25l\x1b[2;24H\x1b[?25h\x1b[25lABC     \x1b[2;27H\x1b[?25h";
     try testing.expectEqualStrings(
         "\x1b[25l\x1b[2;24H\x1b[?25h\x1b[25lABC     \x1b[K\x1b[2;27H\x1b[?25h",
-        applyAll(in, &out),
+        try applyAll(in, &out),
     );
 }
 
 test "惯用式 A 没有擦除尝试时不得追加 ESC[K" {
     const testing = std.testing;
-    const stream = "\x1b[25l\x1b[2;1H\x1b[?25h\x1b[25lABC\x1b[2;4H\x1b[?25h";
     var out: [256]u8 = undefined;
-    try testing.expectEqualStrings(stream, applyAll(stream, &out));
+    const stream = "\x1b[25l\x1b[2;1H\x1b[?25h\x1b[25lABC\x1b[2;4H\x1b[?25h";
+    try testing.expectEqualStrings(stream, try applyAll(stream, &out));
 }
 
-test "惯用式 B：空格擦除 + 存/恢复光标，文本后补 ESC[K" {
+test "惯用式 B：长空格串不丢后续输出" {
     const testing = std.testing;
-    var in_buf: [128]u8 = undefined;
-    var want_buf: [128]u8 = undefined;
-    const head = "\x1b[2;21H\x1b7\x1b[2;21H\x1b[0m";
-    const mid = "\x1b8C:\\path\\x.png";
-    const tail = "\x1b[2;21H";
+    var in_buf: [14000]u8 = undefined;
     var n: usize = 0;
+    const head = "\x1b[7;21H\x1b7\x1b[7;21H\x1b[0m";
     @memcpy(in_buf[n..][0..head.len], head);
     n += head.len;
-    @memset(in_buf[n..][0..37], ' ');
-    n += 37;
-    @memcpy(in_buf[n..][0..mid.len], mid);
-    n += mid.len;
-    @memcpy(in_buf[n..][0..tail.len], tail);
-    n += tail.len;
-
-    var m: usize = 0;
-    @memcpy(want_buf[m..][0..head.len], head);
-    m += head.len;
-    @memset(want_buf[m..][0..37], ' ');
-    m += 37;
-    @memcpy(want_buf[m..][0..mid.len], mid);
-    m += mid.len;
-    @memcpy(want_buf[m..][0..3], "\x1b[K");
-    m += 3;
-    @memcpy(want_buf[m..][0..tail.len], tail);
-    m += tail.len;
-
-    var out: [256]u8 = undefined;
-    try testing.expectEqualStrings(want_buf[0..m], applyAll(in_buf[0..n], &out));
+    @memset(in_buf[n..][0..10000], ' ');
+    n += 10000;
+    const rest = "\x1b8SHORT\x1b[7;26H";
+    @memcpy(in_buf[n..][0..rest.len], rest);
+    n += rest.len;
+    var out: [14064]u8 = undefined;
+    const got = try applyAll(in_buf[0..n], &out);
+    try testing.expect(std.mem.indexOf(u8, got, "SHORT\x1b[K\x1b[7;26H") != null);
+    try testing.expectEqual(@as(usize, n + 3), got.len);
+    try testing.expectEqualStrings(in_buf[0 .. n - rest.len + 2], got[0 .. n - rest.len + 2]);
+    try testing.expectEqualStrings("SHORT\x1b[K\x1b[7;26H", got[got.len - 15 ..]);
 }
 
-test "普通文本与无关键不受影响" {
+test "普通文本与半截转义不受影响" {
     const testing = std.testing;
-    var out: [128]u8 = undefined;
-    try testing.expectEqualStrings("hello", applyAll("hello", &out));
-    try testing.expectEqualStrings("\x1b[25lxyz", applyAll("\x1b[25lxyz", &out));
-    // 第 5 行的 CUP 不算（只针对第 2 行 = cmd 输入行）
-    const other = "\x1b[5;1H\x1b7\x1b[5;1H\x1b[0m \x1b8ABC";
-    try testing.expectEqualStrings(other, applyAll(other, &out));
+    var out: [256]u8 = undefined;
+    try testing.expectEqualStrings("hello", try applyAll("hello", &out));
+    try testing.expectEqualStrings("\x1b[25lxyz", try applyAll("\x1b[25lxyz", &out));
+    const other = "\x1b[5;1H\x1b[2J\x1b8ABC";
+    try testing.expectEqualStrings(other, try applyAll(other, &out));
 }
 
 test "文本里含控制字符时不补（避免误擦）" {
     const testing = std.testing;
-    var out: [128]u8 = undefined;
+    var out: [256]u8 = undefined;
     const in = "\x1b[25l\x1b[2;1H\x1b[?25h\x1b[25lAB\rCD";
-    try testing.expectEqualStrings(in, applyAll(in, &out));
+    try testing.expectEqualStrings(in, try applyAll(in, &out));
 }
 
 test "逐字节喂 == 整块喂（块边界不影响结果）" {
     const testing = std.testing;
-    const stream = "\x1b[25l\x1b[2;5H\x1b[?25h\x1b[25lAB\x1b[2;7H" ++
-        "\x1b[2;5H\x1b7\x1b[2;5H\x1b[0m   \x1b8CD\x1b[2;7H";
+    const stream = "\x1b[25l\x1b[5;5H\x1b[?25h\x1b[25lAB\x1b[5;7H" ++
+        "\x1b[5;5H\x1b7\x1b[5;5H\x1b[0m   \x1b8CD\x1b[5;7H";
     var whole: [512]u8 = undefined;
     var bybyte: [512]u8 = undefined;
-    try testing.expectEqualStrings(applyAll(stream, &whole), applyBytewise(stream, &bybyte));
+    try testing.expectEqualStrings(try applyAll(stream, &whole), try applyBytewise(stream, &bybyte));
 }
 
-/// 从惯用式头部里取出**第一个** `ESC[2;<col>H` 的列号（允许后面还有别的序列）。
-fn headerCol(hdr: []const u8) usize {
-    var i: usize = 0;
-    while (i + 4 < hdr.len) : (i += 1) {
-        if (!std.mem.startsWith(u8, hdr[i..], "\x1b[2;")) continue;
-        var j = i + 4;
-        var col: usize = 0;
-        const start = j;
-        while (j < hdr.len and hdr[j] >= '0' and hdr[j] <= '9') : (j += 1) {
-            col = col * 10 + (hdr[j] - '0');
-        }
-        if (j > start and j < hdr.len and hdr[j] == 'H') return col;
-    }
-    return 0;
+test "输出缓冲不足时报错且不丢输入" {
+    const testing = std.testing;
+    var f: Fixer = .{};
+    var tiny: [1]u8 = undefined;
+    try testing.expectError(error.OutputTooSmall, f.feed("hello", &tiny));
+    var out: [64]u8 = undefined;
+    try testing.expectEqualStrings("hello", try f.feed("hello", &out));
 }
 
-/// `s` 是否正好是 `ESC[2;<digits>H`；是则返回列号。
-fn cupColumn(s: []const u8) ?usize {
-    if (!std.mem.startsWith(u8, s, "\x1b[2;")) return null;
-    var i: usize = 4;
-    const start = i;
-    var col: usize = 0;
-    while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) {
-        col = col * 10 + (s[i] - '0');
-    }
-    if (i == start) return null;
-    if (i >= s.len or s[i] != 'H') return null;
-    if (i + 1 != s.len) return null;
-    return col;
+test "超长文本溢出后仍保持字节顺序" {
+    const testing = std.testing;
+    var in_buf: [MAX_PENDING + 100]u8 = undefined;
+    const head = "\x1b[25l\x1b[2;1H\x1b[?25h\x1b[25l";
+    @memcpy(in_buf[0..head.len], head);
+    @memset(in_buf[head.len .. head.len + MAX_PENDING], 'A');
+    const tail = "TAIL\x1b[2;1H";
+    @memcpy(in_buf[head.len + MAX_PENDING ..][0..tail.len], tail);
+    const n = head.len + MAX_PENDING + tail.len;
+    var out: [MAX_PENDING + 256]u8 = undefined;
+    const got = try applyAll(in_buf[0..n], &out);
+    try testing.expectEqualStrings(in_buf[0..n], got);
 }
 
 test "组合字符宽度：U+1DC0 不占格，CJK 仍占两格" {
     const testing = std.testing;
     var f: Fixer = .{ .cursor_fix = true };
-    const stream = "\x1b[25l\x1b[2;1H\x1b[?25h\x1b[25la᷀\x1b[2;3H\x1b[?25h";
+    const stream = "\x1b[25l\x1b[3;1H\x1b[?25h\x1b[25la᷀\x1b[3;3H\x1b[?25h";
     var out: [256]u8 = undefined;
-    _ = f.feed(stream, &out);
+    _ = try f.feed(stream, &out);
     try testing.expectEqual(@as(usize, 2), f.text_chars);
     try testing.expectEqual(@as(usize, 1), f.text_cells);
 }
 
-test "cupColumn / headerCol" {
-    const testing = std.testing;
-    try testing.expectEqual(@as(?usize, 24), cupColumn("\x1b[2;24H"));
-    try testing.expectEqual(@as(?usize, null), cupColumn("\x1b[2;24Hx"));
-    try testing.expectEqual(@as(?usize, null), cupColumn("\x1b[3;24H"));
-    try testing.expectEqual(@as(usize, 21), headerCol("\x1b[2;21H\x1b7\x1b[2;21H\x1b[0m"));
-}
-
-test "光标列纠正：ConPTY 按字符数算列时改成按格数" {
+test "A 式宽字符光标纠正排除尾部补空" {
     const testing = std.testing;
     var f: Fixer = .{ .cursor_fix = true };
-    // 惯用式 B 画 "图片"（2 字符 4 格）后，ConPTY 把光标指到 21+2=23（按字符数），应为 21+4=25
-    var stream_buf: [128]u8 = undefined;
-    var n: usize = 0;
-    const head = "\x1b[2;21H\x1b7\x1b[2;21H\x1b[0m";
-    @memcpy(stream_buf[n..][0..head.len], head);
-    n += head.len;
-    @memset(stream_buf[n..][0..2], ' ');
-    n += 2;
-    const rest = "\x1b8图片\x1b[2;23H";
-    @memcpy(stream_buf[n..][0..rest.len], rest);
-    n += rest.len;
-
+    const stream = "\x1b[25l\x1b[9;21H\x1b[?25h\x1b[25l图片     \x1b[9;23H\x1b[?25h";
     var out: [256]u8 = undefined;
-    const got = f.feed(stream_buf[0..n], &out);
-    try testing.expect(std.mem.indexOf(u8, got, "\x1b[2;25H") != null);
+    const got = try f.feed(stream, &out);
+    try testing.expect(std.mem.indexOf(u8, got, "\x1b[9;25H") != null);
+}
+
+test "B 式两个 CUP 不同位置时不误补" {
+    const testing = std.testing;
+    const stream = "\x1b[4;10H\x1b7\x1b[4;20H\x1b[0m   \x1b8TEXT";
+    var out: [256]u8 = undefined;
+    try testing.expectEqualStrings(stream, try applyAll(stream, &out));
+}
+
+test "B 式文本在 read 边界立即发出" {
+    const testing = std.testing;
+    var f: Fixer = .{ .cursor_fix = true };
+    const stream = "\x1b[7;21H\x1b7\x1b[7;21H\x1b[0m  \x1b8图片";
+    var out: [256]u8 = undefined;
+    const head = try f.feed(stream, &out);
+    try testing.expectEqualStrings(stream[0 .. stream.len - 6], head);
+    const text = try f.flushPending(out[head.len..]);
+    try testing.expectEqualStrings("图片\x1b[K", text);
+}
+
+test "B 式 read 边界不截断 UTF-8 字符" {
+    const testing = std.testing;
+    var f: Fixer = .{};
+    var out: [256]u8 = undefined;
+    const head = "\x1b[2;1H\x1b7\x1b[2;1H\x1b[0m \x1b8";
+    _ = try f.feed(head, &out);
+    _ = try f.feed("A\xe5", &out);
+    const first = try f.flushPending(&out);
+    try testing.expectEqualStrings("A\x1b[K", first);
+    _ = try f.feed("\x9b\xbe", &out);
+    const second = try f.flushPending(&out);
+    try testing.expectEqualStrings("图\x1b[K", second);
+}
+
+test "erase_fix=0 不影响独立的光标纠正" {
+    const testing = std.testing;
+    var f: Fixer = .{ .cursor_fix = true, .erase_fix = false };
+    const stream = "\x1b[25l\x1b[2;1H\x1b[?25h\x1b[25l图片\x1b[2;3H\x1b[?25h";
+    var out: [256]u8 = undefined;
+    const got = try f.feed(stream, &out);
+    try testing.expect(std.mem.indexOf(u8, got, "\x1b[2;5H") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "\x1b[K") == null);
+}
+
+test "连续 B 重写不丢后续候选" {
+    const testing = std.testing;
+    const stream = "\x1b[4;30H\x1b7\x1b[4;30H\x1b[0m       \x1b8SHORT" ++
+        "\x1b[4;30H\x1b7\x1b[4;30H\x1b[0m                          \x1b8LONG";
+    var out: [512]u8 = undefined;
+    const got = try applyAll(stream, &out);
+    try testing.expect(std.mem.indexOf(u8, got, "SHORT\x1b[K\x1b[4;30H\x1b7") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "LONG") != null);
+}
+
+test "真实两轮 B 重写逐字节与整块一致" {
+    const testing = std.testing;
+    const stream = "\x1b[4;30H\x1b7\x1b[4;30H\x1b[0m       \x1b8cd cn-测试图片备份2026-素材-ABCDE" ++
+        "\x1b[4;30H\x1b7\x1b[4;30H\x1b[0m                          \x1b8cd cn-测试图片备份2026-素材-ABCDE-abcdefghijklmnopqrstuvwxyz-ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789-末端长文件名回归测试";
+    var whole: [1024]u8 = undefined;
+    var bybyte: [1024]u8 = undefined;
+    const a = try applyAll(stream, &whole);
+    const b = try applyBytewise(stream, &bybyte);
+    try testing.expectEqualStrings(a, b);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, a, "\x1b[K"));
+}
+
+test "完整 CUP 立即发出，不挂起块尾光标" {
+    const testing = std.testing;
+    var f: Fixer = .{};
+    var out: [128]u8 = undefined;
+    const stream = "\x1b[10;48H\x1b7\x1b[10;48H\x1b[0m \x1b8ABC\x1b[10;51H";
+    const got = try f.feed(stream, &out);
+    const want = stream[0 .. stream.len - 8] ++ "\x1b[K\x1b[10;51H";
+    try testing.expectEqualStrings(want, got);
+    try testing.expectEqual(.after_cup, f.state);
+}
+
+test "异常超长 CUP 不吞后续输出" {
+    const testing = std.testing;
+    var in_buf: [200]u8 = undefined;
+    @memcpy(in_buf[0..2], "\x1b[");
+    @memset(in_buf[2..100], '9');
+    @memcpy(in_buf[100..][0..5], "HTAIL");
+    var out: [256]u8 = undefined;
+    const got = try applyAll(in_buf[0..105], &out);
+    try testing.expectEqualStrings(in_buf[0..105], got);
 }

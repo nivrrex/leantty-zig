@@ -122,7 +122,7 @@ void w32_set_title(void *ctx, const char *title);
 int w32_clipboard_read(char *buf, int cap);
 void w32_clipboard_write(const char *utf8, int len);
 
-/* 读整个文件；返回字节数（-1 失败）。 */
+/* 读整个文件；返回字节数，-1 失败，-2 表示超过 cap-1 被拒绝。 */
 int w32_read_file(const char *path, char *buf, int cap);
 /* 文件是否存在（1/0，UTF-8 路径）。 */
 int w32_file_exists(const char *path);
