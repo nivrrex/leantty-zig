@@ -192,6 +192,76 @@ else
 fi
 unset LEANTTY_CONFIG
 
+echo "== D Shift+PgUp/PgDn/Home/End scrollback =="
+TAG_D=win-regress-scroll-0126
+D_DUMP="$(dump_file "$TAG_D")"
+stop_instance "$TAG_D"
+rm -f "$D_DUMP"
+start_instance "$TAG_D" --cols 100 --rows 24 -e powershell -NoProfile -Command "1..100 | % { 'L' + \$_ }; Start-Sleep 30"
+pid=$(instance_pid "$TAG_D")
+if [ -z "$pid" ]; then
+  echo "FAIL $TAG_D: 实例没起来"
+  FAIL=$((FAIL + 1))
+else
+  for _ in $(seq 1 40); do
+    grep -q '^L100$' "$D_DUMP" 2>/dev/null && break
+    sleep 0.25
+  done
+  if ! grep -q '^L100$' "$D_DUMP" 2>/dev/null; then
+    echo "FAIL $TAG_D-output: 未看到 L100"
+    FAIL=$((FAIL + 1))
+  elif ! powershell -NoProfile -ExecutionPolicy Bypass -File "$HERE/tools/focus.ps1" -processId "$pid" 2>/dev/null | grep -q FOCUS_OK; then
+    echo "FAIL $TAG_D-focus: 窗口未获得前台"
+    FAIL=$((FAIL + 1))
+  else
+    bottom=$(tail -n +2 "$D_DUMP" | sed -n '1p' | tr -d '\r')
+    powershell -NoProfile -ExecutionPolicy Bypass -File "$HERE/tools/inject_key.ps1" -Mode keybd_event -ProcessId "$pid" -Vk 0x21 -Mods 1 >/dev/null 2>&1
+    sleep 0.5
+    up=$(tail -n +2 "$D_DUMP" | sed -n '1p' | tr -d '\r')
+    if [ "$bottom" != "$up" ]; then
+      echo "PASS $TAG_D-shift-pageup"
+      PASS=$((PASS + 1))
+    else
+      echo "FAIL $TAG_D-shift-pageup: 视口未变化"
+      FAIL=$((FAIL + 1))
+    fi
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File "$HERE/tools/inject_key.ps1" -Mode keybd_event -ProcessId "$pid" -Vk 0x24 -Mods 1 >/dev/null 2>&1
+    sleep 0.5
+    top=$(tail -n +2 "$D_DUMP" | sed -n '1p' | tr -d '\r')
+    if [ "$top" != "$up" ]; then
+      echo "PASS $TAG_D-shift-home"
+      PASS=$((PASS + 1))
+    else
+      echo "FAIL $TAG_D-shift-home: 未滚到顶部"
+      FAIL=$((FAIL + 1))
+    fi
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File "$HERE/tools/inject_key.ps1" -Mode keybd_event -ProcessId "$pid" -Vk 0x23 -Mods 1 >/dev/null 2>&1
+    sleep 0.5
+    back=$(tail -n +2 "$D_DUMP" | sed -n '1p' | tr -d '\r')
+    if [ "$back" = "$bottom" ]; then
+      echo "PASS $TAG_D-shift-end"
+      PASS=$((PASS + 1))
+    else
+      echo "FAIL $TAG_D-shift-end: 未回到底部"
+      FAIL=$((FAIL + 1))
+    fi
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File "$HERE/tools/inject_key.ps1" -Mode keybd_event -ProcessId "$pid" -Vk 0x22 -Mods 1 >/dev/null 2>&1
+    sleep 0.5
+    down=$(tail -n +2 "$D_DUMP" | sed -n '1p' | tr -d '\r')
+    if [ "$down" = "$bottom" ]; then
+      echo "PASS $TAG_D-shift-pagedown-at-bottom"
+      PASS=$((PASS + 1))
+    else
+      echo "FAIL $TAG_D-shift-pagedown-at-bottom: 底部继续下翻改变了视口"
+      FAIL=$((FAIL + 1))
+    fi
+  fi
+  stop_instance "$TAG_D"
+fi
+
 echo
 echo "===== win-regress: PASS=$PASS FAIL=$FAIL ====="
 [ "$FAIL" -eq 0 ]

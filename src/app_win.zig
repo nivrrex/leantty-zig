@@ -785,6 +785,18 @@ fn handleKey(
         }
     }
 
+    // Shift+PgUp/PgDn/Home/End：与 Linux/alacritty 一致的 scrollback 快捷键。
+    // 必须在编码前拦截，否则这些组合会作为 CSI 5;2~/6;2~ 发给子进程。
+    if (winkey.scrollActionFor(ev.vk, shift, ctrl, alt)) |action| {
+        switch (action) {
+            .page_up => term.scrollDelta(-@as(isize, term.rows())),
+            .page_down => term.scrollDelta(@as(isize, term.rows())),
+            .top => term.scrollTop(),
+            .bottom => term.scrollBottom(),
+        }
+        return;
+    }
+
     // WIN32_INPUT_MODE 下，ConPTY 把输入流当"记录 + 字面文本"解释：裸 `\t` 会作为
     // **文本**插进子进程的输入缓冲，cmd.exe 的补全要的是"Tab 按键"（VK_TAB 的 KEY_EVENT），
     // 于是补全不触发、光标被字面制表符推到下一行（用户实测：Tab 补全新起一行）。

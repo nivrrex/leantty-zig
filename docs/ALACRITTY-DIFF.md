@@ -1,6 +1,6 @@
 # 与 alacritty 0.17.0 的差异清单
 
-对比对象：本机安装的 **alacritty 0.17.0**（`/usr/local/bin/alacritty`，`alacritty --version`）与本项目 **0.1.26**。
+对比对象：本机安装的 **alacritty 0.17.0**（`/usr/local/bin/alacritty`，`alacritty --version`）与本项目 **0.1.27**。
 
 证据分三类，每条后面标注：
 

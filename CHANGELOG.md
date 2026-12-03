@@ -1,5 +1,21 @@
 # 变更记录
 
+## 0.1.27
+
+### 新增（Windows）
+
+- 补齐 alacritty 风格的 scrollback 快捷键：`Shift+PageUp` 上翻页、`Shift+PageDown` 下翻页、`Shift+Home` 到顶、`Shift+End` 到底。
+- 快捷键只在纯 Shift 组合下生效，不抢占 Ctrl/Alt 组合；新增按键映射单测和 Windows 回归用例。
+
+### 清理
+
+- 移除仓库中误跟踪的 QEMU core dump。
+
+### 验证
+
+- Linux Debug/ReleaseSafe 单测 86/86；Linux 与 Windows 交叉构建、bench 通过。
+- Linux smoke 7/7、共享 e2e 16/16、附加 e2e 47/47、按键矩阵 49/49、GPU 整帧对拍、GTK 拖放 3/3 通过。
+
 ## 0.1.26
 
 ### 修复（Windows）

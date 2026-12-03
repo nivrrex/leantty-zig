@@ -35,7 +35,8 @@ Linux（X11，主要目标，完整测试过）：
 - **输入**：按键编码在测试矩阵（49 条：可打印字符、Ctrl/Alt 组合、方向键、F1–F12、小键盘、
   Insert 家族、AltGr、应用光标/键区模式）上与 alacritty 逐字节一致。输入法直连 IBus（不走 XIM），
   支持 rime 里配置的 Shift 轻按切换中英文。鼠标上报、选区（单击/双击/三击/拖选，拖到首/末行会自动滚动并继续扩展）、
-  经由 PRIMARY/CLIPBOARD 的复制粘贴、带滚动条的滚轮回滚。
+  经由 PRIMARY/CLIPBOARD 的复制粘贴、带滚动条的滚轮回滚；`Shift+PageUp/PageDown/Home/End`
+  在 Linux 与 Windows 上都用于 scrollback 翻页和到顶/到底。
 - **拖放文件**：把文件从文件管理器拖进窗口，路径会写进 PTY（Linux 走 XDND，Windows 走
   `WM_DROPFILES`）。口径与 alacritty 一致——每个路径后跟一个空格、多文件用空格连接，
   程序开了括号粘贴（DEC 2004）时整段被 `ESC[200~ … ESC[201~` 包裹。

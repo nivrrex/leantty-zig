@@ -211,6 +211,34 @@ pub fn gateKittyFlags(comptime T: type, openconsole: bool, flags: T) T {
     return if (openconsole) flags else std.mem.zeroes(T);
 }
 
+/// Windows 内置的 scrollback 快捷键；只接受 Shift，不接受 Ctrl/Alt。
+pub const ScrollAction = enum { page_up, page_down, top, bottom };
+
+pub fn scrollActionFor(vk: u32, shift: bool, ctrl: bool, alt: bool) ?ScrollAction {
+    if (!shift or ctrl or alt) return null;
+    return switch (vk) {
+        0x21 => .page_up, // VK_PRIOR
+        0x22 => .page_down, // VK_NEXT
+        0x24 => .top, // VK_HOME
+        0x23 => .bottom, // VK_END
+        else => null,
+    };
+}
+
+test "Windows Shift+PgUp/PgDn/Home/End 映射为 scrollback 动作" {
+    try testing.expectEqual(ScrollAction.page_up, scrollActionFor(0x21, true, false, false).?);
+    try testing.expectEqual(ScrollAction.page_down, scrollActionFor(0x22, true, false, false).?);
+    try testing.expectEqual(ScrollAction.top, scrollActionFor(0x24, true, false, false).?);
+    try testing.expectEqual(ScrollAction.bottom, scrollActionFor(0x23, true, false, false).?);
+}
+
+test "scrollback 快捷键只在纯 Shift 下生效" {
+    try testing.expect(scrollActionFor(0x21, false, false, false) == null);
+    try testing.expect(scrollActionFor(0x21, true, true, false) == null);
+    try testing.expect(scrollActionFor(0x21, true, false, true) == null);
+    try testing.expect(scrollActionFor(0x41, true, false, false) == null);
+}
+
 test "gateKittyFlags: 无 OpenConsole 时清零，有则原样" {
     try testing.expectEqual(@as(u5, 0), gateKittyFlags(u5, false, 3));
     try testing.expectEqual(@as(u5, 3), gateKittyFlags(u5, true, 3));
