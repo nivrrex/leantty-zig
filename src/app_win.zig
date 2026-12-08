@@ -165,6 +165,10 @@ var drag_anchor: ?vt.Wrapper.Anchor = null;
 /// 最近一次左键按下是第几击（1=单击，2=双击选词，3=三击选行）。
 /// 松开时据此决定"清掉选区"还是"保留并复制"：早前三击/双击的选区会在松开时被清掉，
 /// 而单击建立的一格选区又会被写进剪贴板，导致右键 Paste 粘出点击处那一个字符。
+const DragMode = enum { none, simple, word, line };
+var drag_mode: DragMode = .none;
+var drag_range: ?vt.Wrapper.SelectionRange = null;
+var drag_rect = false;
 var last_press_count: u32 = 0;
 /// 指针贴住视口上/下边缘：主循环按 ~30ms 节奏继续滚动并扩展。
 var drag_edge: i8 = 0;
@@ -347,7 +351,7 @@ pub fn run(
         vt_colors,
     );
     defer term.destroy();
-    if (cfg.selection_escape_chars) |chars| term.setEscapeChars(chars);
+    term.setEscapeChars(cfg.selection_escape_chars orelse config.default_semantic_escape_chars);
 
     var cursor_paint = cursorPaint(&cfg);
 
@@ -527,19 +531,13 @@ pub fn run(
         }
 
         // 拖选自动滚动：指针贴住视口上/下边缘时，即使鼠标不再移动也持续滚动并扩展选区
-        if (drag_edge != 0) {
+        if (drag_mode != .none and drag_edge != 0) {
             const now = nowMs();
             if (now - drag_edge_last_ms >= 30) {
                 drag_edge_last_ms = now;
                 term.scrollDelta(if (drag_edge > 0) 2 else -2);
                 const edge_rows: c_int = @intCast(term.rows());
-                if (drag_anchor) |a| {
-                    _ = term.selectFromAnchor(
-                        a,
-                        @intCast(@max(drag_edge_x, 0)),
-                        @intCast(if (drag_edge > 0) edge_rows - 1 else 0),
-                    );
-                }
+                extendDrag(term, @max(drag_edge_x, 0), if (drag_edge > 0) edge_rows - 1 else 0);
                 needs_present = true;
             }
         }
@@ -744,7 +742,8 @@ fn handleKeybinding(
         const action = keybind.actionFromName(binding.action) orelse continue;
         switch (action) {
             .copy => copyToClipboard(term, writer),
-            .paste => pasteFromClipboard(term, win, alloc),
+            .paste, .paste_selection => pasteFromClipboard(term, win, alloc),
+            .expand_selection => {},
             .scroll_page_up => term.scrollDelta(-@as(isize, term.rows())),
             .scroll_page_down => term.scrollDelta(@as(isize, term.rows())),
             .scroll_top => term.scrollTop(),
@@ -1035,6 +1034,35 @@ fn cellAt(ev: *const w32.Event, cell_w: c_int, cell_h: c_int, cols: c_int, rows:
     return .{ .x = cx, .y = cy };
 }
 
+fn extendDrag(term: *vt.Wrapper, x: c_int, y: c_int) void {
+    const cx: u16 = @intCast(@max(x, 0));
+    const cy: u16 = @intCast(@max(y, 0));
+    switch (drag_mode) {
+        .none => {},
+        .simple => {
+            if (drag_anchor) |anchor| _ = term.selectFromAnchorMode(anchor, cx, cy, drag_rect);
+        },
+        .word => {
+            const anchor = drag_range orelse return;
+            const cur = term.wordRangeAt(cx, cy) orelse return;
+            if (cur.start.before(anchor.start)) {
+                term.setSelectionRange(.{ .start = cur.start, .end = anchor.end }, false);
+            } else {
+                term.setSelectionRange(.{ .start = anchor.start, .end = cur.end }, false);
+            }
+        },
+        .line => {
+            const anchor = drag_range orelse return;
+            const cur = term.lineRangeAt(cx, cy) orelse return;
+            if (cur.start.before(anchor.start)) {
+                term.setSelectionRange(.{ .start = cur.start, .end = anchor.end }, false);
+            } else {
+                term.setSelectionRange(.{ .start = anchor.start, .end = cur.end }, false);
+            }
+        },
+    }
+}
+
 fn handleMouse(
     term: *vt.Wrapper,
     win: ?*anyopaque,
@@ -1049,12 +1077,15 @@ fn handleMouse(
     const cols: c_int = @intCast(term.rs.cols);
     const rows: c_int = @intCast(term.rs.rows);
     const pos = cellAt(ev, cell_w, cell_h, cols, rows);
+    const shift = (ev.state & 1) != 0;
+    const ctrl = (ev.state & 2) != 0;
     kdbg("[mouse] act={d} btn={d} cell=({d},{d}) drag={} cnt={d} anchor=({d},{d}) sel={}\n", .{
         ev.action,     ev.button,     pos.x,               pos.y, st.drag.*, st.click_count.*,
         st.anchor_x.*, st.anchor_y.*, term.hasSelection(),
     });
 
-    if (term.mouseReporting()) {
+    // 开启鼠标上报时，Shift 强制回到本地选择语义（alacritty 同口径）。
+    if (term.mouseReporting() and !shift) {
         const action: gh.input.MouseAction = switch (ev.action) {
             MOUSE_PRESS => .press,
             MOUSE_RELEASE => .release,
@@ -1078,9 +1109,7 @@ fn handleMouse(
 
     switch (ev.action) {
         MOUSE_PRESS => {
-            // 鼠标绑定（[[mouse.bindings]]）：与 Linux 侧同一套配置口径，
-            // Right/Middle/Left → Copy/Paste。不在终端里硬编码
-            // “右键=粘贴”，以免与 Linux 行为不一致。
+            // 鼠标绑定（[[mouse.bindings]]）：与 Linux 侧同一套配置口径。
             if (ev.button != BTN_LEFT) {
                 const name = switch (ev.button) {
                     BTN_RIGHT => "Right",
@@ -1090,8 +1119,28 @@ fn handleMouse(
                 if (mouseAction(cfg.mouse_bindings, name)) |act| {
                     switch (act) {
                         .copy => copyToClipboard(term, writer),
-                        .paste => pasteFromClipboard(term, win, alloc),
+                        .paste, .paste_selection => pasteFromClipboard(term, win, alloc),
+                        .expand_selection => _ = term.extendSelectionTo(@intCast(pos.x), @intCast(pos.y)),
+                        .scroll_page_up => term.scrollDelta(-@as(isize, term.rows())),
+                        .scroll_page_down => term.scrollDelta(@as(isize, term.rows())),
+                        .scroll_top => term.scrollTop(),
+                        .scroll_bottom => term.scrollBottom(),
+                        .quit => std.process.exit(0),
                     }
+                    return;
+                }
+
+                // 换按键会重置连击链。
+                st.click_count.* = 0;
+                st.click_ms.* = nowMs();
+
+                // alacritty 默认：右键 ExpandSelection，中键 PasteSelection。
+                if (ev.button == BTN_RIGHT) {
+                    if (term.hasSelection()) _ = term.extendSelectionTo(@intCast(pos.x), @intCast(pos.y));
+                    return;
+                }
+                if (ev.button == BTN_MIDDLE) {
+                    pasteFromClipboard(term, win, alloc);
                     return;
                 }
                 return;
@@ -1100,8 +1149,7 @@ fn handleMouse(
             const pixel_w: i64 = @as(i64, cols) * @as(i64, cell_w);
             if (sbgeo.hitsBar(@intCast(ev.x), @intCast(@max(pixel_w, 1)))) return;
             const now = nowMs();
-            const near = @abs(pos.x - st.click_x.*) <= 1 and @abs(pos.y - st.click_y.*) <= 1;
-            if (now - st.click_ms.* < 500 and near) {
+            if (now - st.click_ms.* < 400) {
                 st.click_count.* += 1;
             } else {
                 st.click_count.* = 1;
@@ -1110,7 +1158,19 @@ fn handleMouse(
             st.click_x.* = pos.x;
             st.click_y.* = pos.y;
 
-            switch (st.click_count.*) {
+            if (ctrl) {
+                // Ctrl+左键：矩形块选择（alacritty SelectionType::Block）。
+                last_press_count = 1;
+                st.drag.* = true;
+                st.anchor_x.* = pos.x;
+                st.anchor_y.* = pos.y;
+                drag_anchor = term.selectAnchor(@intCast(@max(pos.x, 0)), @intCast(@max(pos.y, 0)));
+                drag_edge = 0;
+                drag_mode = .simple;
+                drag_range = null;
+                drag_rect = true;
+                term.clearSelection();
+            } else switch (st.click_count.*) {
                 1 => {
                     last_press_count = 1;
                     st.drag.* = true;
@@ -1118,21 +1178,47 @@ fn handleMouse(
                     st.anchor_y.* = pos.y;
                     drag_anchor = term.selectAnchor(@intCast(@max(pos.x, 0)), @intCast(@max(pos.y, 0)));
                     drag_edge = 0;
+                    drag_mode = .simple;
+                    drag_range = null;
+                    drag_rect = false;
                     term.clearSelection();
                 },
                 2 => {
                     last_press_count = 2;
-                    _ = term.selectWordAt(@intCast(pos.x), @intCast(pos.y));
-                    st.drag.* = false;
-                    // Windows 只有 CLIPBOARD：选完立刻写入，右键 Paste 才拿到这个词
-                    copyToClipboard(term, writer);
+                    if (term.selectWordAt(@intCast(pos.x), @intCast(pos.y))) {
+                        st.drag.* = true;
+                        st.anchor_x.* = pos.x;
+                        st.anchor_y.* = pos.y;
+                        drag_mode = .word;
+                        drag_range = term.selectionRange();
+                        drag_rect = false;
+                    }
+                },
+                3 => {
+                    last_press_count = 3;
+                    if (term.selectLineAt(@intCast(pos.x), @intCast(pos.y))) {
+                        st.drag.* = true;
+                        st.anchor_x.* = pos.x;
+                        st.anchor_y.* = pos.y;
+                        drag_mode = .line;
+                        drag_range = term.selectionRange();
+                        drag_rect = false;
+                    }
+                    st.click_count.* = 3;
                 },
                 else => {
-                    last_press_count = 3;
-                    _ = term.selectLineAt(@intCast(pos.x), @intCast(pos.y));
-                    st.click_count.* = 0;
-                    st.drag.* = false;
-                    copyToClipboard(term, writer);
+                    // alacritty 第四次点击回到 Click，而不是一直按三击处理。
+                    if (st.click_count.* > 3) st.click_count.* = 1;
+                    last_press_count = 1;
+                    st.drag.* = true;
+                    st.anchor_x.* = pos.x;
+                    st.anchor_y.* = pos.y;
+                    drag_anchor = term.selectAnchor(@intCast(@max(pos.x, 0)), @intCast(@max(pos.y, 0)));
+                    drag_edge = 0;
+                    drag_mode = .simple;
+                    drag_range = null;
+                    drag_rect = false;
+                    term.clearSelection();
                 },
             }
         },
@@ -1149,27 +1235,34 @@ fn handleMouse(
                     term.scrollDelta(-1);
                     drag_edge = -1;
                     drag_edge_x = pos.x;
-                    _ = term.selectFromAnchor(drag_anchor orelse return, @intCast(@max(pos.x, 0)), 0);
+                    extendDrag(term, @max(pos.x, 0), 0);
                 } else if (pos.y >= vp_rows - 1) {
                     term.scrollDelta(1);
                     drag_edge = 1;
                     drag_edge_x = pos.x;
-                    _ = term.selectFromAnchor(drag_anchor orelse return, @intCast(@max(pos.x, 0)), @intCast(vp_rows - 1));
+                    extendDrag(term, @max(pos.x, 0), vp_rows - 1);
                 } else {
                     drag_edge = 0;
-                    if (drag_anchor) |a| {
-                        _ = term.selectFromAnchor(a, @intCast(@max(pos.x, 0)), @intCast(@max(pos.y, 0)));
-                    }
+                    extendDrag(term, @max(pos.x, 0), @max(pos.y, 0));
                 }
             }
         },
         MOUSE_RELEASE => {
+            if (ev.button == BTN_RIGHT) {
+                drag_edge = 0;
+                if (cfg.save_to_clipboard and term.hasSelection()) copyToClipboard(term, writer);
+                return;
+            }
             if (ev.button != BTN_LEFT) return;
             const was_drag = st.drag.*;
             st.drag.* = false;
             drag_edge = 0;
+            drag_mode = .none;
+            drag_range = null;
+            drag_rect = false;
             if (last_press_count >= 2) {
-                // 双击/三击：选区在按下时建立并已复制，松开只保留、不清除
+                // 双击/三击：选区在按下时建立，释放时按 save_to_clipboard 复制。
+                if (cfg.save_to_clipboard and term.hasSelection()) copyToClipboard(term, writer);
             } else if (!was_drag or (pos.x == st.anchor_x.* and pos.y == st.anchor_y.*)) {
                 // 单击（没有拖出选区）：清掉可能残留的选区，行为与 Linux 侧一致。
                 term.clearSelection();
@@ -1183,15 +1276,14 @@ fn handleMouse(
     }
 }
 
-/// [[mouse.bindings]] 里按键名找动作（只认 Copy/Paste 两种 Windows 可执行的动作）。
-fn mouseAction(bindings: [16]?config.MouseBinding, name: []const u8) ?enum { copy, paste } {
+/// [[mouse.bindings]] 里按键名找动作（Windows 按 keybind 统一动作表解析）。
+fn mouseAction(bindings: [16]?config.MouseBinding, name: []const u8) ?keybind.Action {
     if (name.len == 0) return null;
     for (bindings) |maybe| {
         const mb = maybe orelse continue;
         if (mb.button.len == 0 or mb.action.len == 0) continue;
         if (!std.ascii.eqlIgnoreCase(mb.button, name)) continue;
-        if (std.ascii.eqlIgnoreCase(mb.action, "Copy")) return .copy;
-        if (std.ascii.eqlIgnoreCase(mb.action, "Paste")) return .paste;
+        return keybind.actionFromName(mb.action);
     }
     return null;
 }
@@ -1206,7 +1298,7 @@ fn handleWheel(
     cfg: *const config.Config,
     alloc: std.mem.Allocator,
 ) void {
-    if (term.mouseReporting()) {
+    if (term.mouseReporting() and (ev.state & 1) == 0) {
         // 1000/1002/1006：滚轮按 button 4/5 上报
         const btn: gh.input.MouseButton = if (ev.delta > 0) .four else .five;
         encodeMouseEvent(term, win, writer, .press, btn, modsOf(ev), ev.x, ev.y, false, cell_w, cell_h);
@@ -1216,7 +1308,13 @@ fn handleWheel(
     if (mouseAction(cfg.mouse_bindings, name)) |act| {
         switch (act) {
             .copy => copyToClipboard(term, writer),
-            .paste => pasteFromClipboard(term, win, alloc),
+            .paste, .paste_selection => pasteFromClipboard(term, win, alloc),
+            .expand_selection => {},
+            .scroll_page_up => term.scrollDelta(-@as(isize, term.rows())),
+            .scroll_page_down => term.scrollDelta(@as(isize, term.rows())),
+            .scroll_top => term.scrollTop(),
+            .scroll_bottom => term.scrollBottom(),
+            .quit => std.process.exit(0),
         }
         return;
     }
@@ -1415,7 +1513,7 @@ fn maybeReloadConfig(
     }
 
     // 3) 其他运行时开关
-    term.setEscapeChars(next.selection_escape_chars orelse "");
+    term.setEscapeChars(next.selection_escape_chars orelse config.default_semantic_escape_chars);
 
     if (restart_wanted)
         std.debug.print("config: 以下改动需重启才生效（行列数/scrollback/启动命令）\n", .{});

@@ -3,6 +3,8 @@
 pub const Action = enum {
     copy,
     paste,
+    paste_selection,
+    expand_selection,
     scroll_page_up,
     scroll_page_down,
     scroll_top,
@@ -45,6 +47,8 @@ pub fn actionFromName(name: []const u8) ?Action {
     const map = .{
         .{ "Copy", Action.copy },
         .{ "Paste", Action.paste },
+        .{ "PasteSelection", Action.paste_selection },
+        .{ "ExpandSelection", Action.expand_selection },
         .{ "ScrollPageUp", Action.scroll_page_up },
         .{ "ScrollPageDown", Action.scroll_page_down },
         .{ "ScrollToTop", Action.scroll_top },

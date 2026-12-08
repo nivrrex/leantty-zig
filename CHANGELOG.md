@@ -1,5 +1,26 @@
 # 变更记录
 
+## 0.1.28
+
+### 修复
+
+- 复制选区时合并终端宽度造成的软换行，不再插入并不存在的硬换行；真实硬换行继续保留。
+- `selection.save_to_clipboard` 默认改为 `false`，与 alacritty 一致；示例配置同步。
+- deb 的 IBus 可选依赖改为 `ibus | libibus-1.0-5`，已安装的自编 `ibus` 可满足依赖，不再额外拉系统 `libibus-1.0-5`。
+
+### 鼠标选择对齐 alacritty
+
+- 连击阈值统一为 400ms，不再要求同一格；双击选词、三击选行，第四次点击回到单击语义。
+- 双击/三击后继续拖动按词/行语义扩展；Ctrl+左键拖动为矩形块选。
+- 右键默认 `ExpandSelection`，中键默认 `PasteSelection`；左键/右键释放时复制。
+- Shift 覆盖鼠标上报，回到本地选择语义；默认词边界字符对齐 alacritty。
+
+### 验证
+
+- Linux Debug 单测 90/90；Linux 与 Windows 交叉构建通过。
+- Linux smoke 7/7、共享 e2e 16/16、附加 e2e 51/51。
+- Windows 真实虚拟机定向鼠标用例 4/4。
+
 ## 0.1.27
 
 ### 新增（Windows）

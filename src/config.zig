@@ -91,8 +91,8 @@ pub const Config = struct {
     /// 运行期能换掉的项（配色、字体、键位、光标……）立即生效；进程级参数
     /// （shell/command、行列数、scrollback 行数、渲染后端）需要重启，会打印提示。
     live_reload: bool = true,
-    /// [selection] save_to_clipboard：拖拽选区时是否同时写 CLIPBOARD。
-    save_to_clipboard: bool = true,
+    /// [selection] save_to_clipboard：拖拽选区时是否同时写 CLIPBOARD（alacritty 默认 false）。
+    save_to_clipboard: bool = false,
     /// [colors.primary] / [colors.cursor] / [colors.selection]
     colors_bg: ?Rgb = null,
     colors_fg: ?Rgb = null,
@@ -111,7 +111,7 @@ pub const Config = struct {
     /// [colors] faint_opacity：压暗强度（0..1，0 = 完全不压暗，1 = 完全变背景色）。
     /// 默认 0.5，等价于 ghostty 的 faint-opacity。
     colors_faint_opacity: f32 = 0.5,
-    /// [selection] semantic_escape_chars：双击选词时视为"词边界"的字符（与 alacritty 同义）
+    /// [selection] semantic_escape_chars：双击选词的边界字符（alacritty 默认值）。
     selection_escape_chars: ?[]const u8 = null,
     /// [font] synthetic_bold：家族没有 Bold 面时是否用合成粗体（默认 true）。
     /// false 则与 alacritty 一致（粗体退化为常规字重）。
@@ -152,7 +152,7 @@ pub const Config = struct {
         self.cursor_blink = false;
         self.cursor_style = null;
         self.live_reload = true;
-        self.save_to_clipboard = true;
+        self.save_to_clipboard = false;
         self.colors_bg = null;
         self.colors_fg = null;
         self.colors_cursor = null;
@@ -170,6 +170,9 @@ pub const Config = struct {
         self.mouse_bindings = @splat(null);
     }
 };
+
+/// alacritty 的默认词边界字符（含制表符的 UI 默认值；配置 "" 会退回空白边界）。
+pub const default_semantic_escape_chars = ",│`|:\"' ()[]{}<>\t";
 
 /// 环境变量/配置文件共用的键名。
 pub const keys = struct {
@@ -268,8 +271,9 @@ pub fn applyToml(cfg: *Config, alloc: std.mem.Allocator, text: []const u8, warn:
     // [[keyboard.bindings]] / [[mouse.bindings]] 的字段已在上面的分支处理。
 
     const valid_actions = [_][]const u8{
-        "Copy",        "Paste",          "ScrollPageUp", "ScrollPageDown",
-        "ScrollToTop", "ScrollToBottom", "Quit",
+        "Copy",           "Paste",          "ScrollPageUp", "ScrollPageDown",
+        "ScrollToTop",    "ScrollToBottom", "Quit",         "ExpandSelection",
+        "PasteSelection",
     };
     const valid_buttons = [_][]const u8{ "Left", "Middle", "Right", "WheelUp", "WheelDown" };
 

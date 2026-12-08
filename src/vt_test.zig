@@ -414,6 +414,26 @@ test "选区：新建终端双击选词前必须初始化词边界" {
     try std.testing.expect(term.selectWordAt(1, 0));
 }
 
+test "默认值对齐 alacritty：不自动写 CLIPBOARD，词边界含标点" {
+    const cfg: config.Config = .{};
+    try std.testing.expect(!cfg.save_to_clipboard);
+    try std.testing.expectEqualStrings(",│`|:\"' ()[]{}<>\t", config.default_semantic_escape_chars);
+}
+
+test "选区：右键扩展从当前起点延伸到目标格" {
+    const term = try newTerm(40, 6);
+    defer term.destroy();
+    term.feed("WORD1 WORD2\r\n");
+    try term.update();
+    try std.testing.expect(term.selectWordAt(1, 0));
+    try std.testing.expect(term.extendSelectionTo(10, 0));
+
+    var writer: std.Io.Writer.Allocating = .init(alloc);
+    defer writer.deinit();
+    try std.testing.expect(try term.copySelection(&writer.writer));
+    try std.testing.expectEqualStrings("WORD1 WORD2", writer.written());
+}
+
 test "复制：无选区时全选并格式化为纯文本" {
     const term = try newTerm(40, 6);
     defer term.destroy();
@@ -430,6 +450,33 @@ test "复制：无选区时全选并格式化为纯文本" {
     try std.testing.expect(std.mem.indexOf(u8, text, "second line") != null);
     // 纯文本输出不应带 SGR/OSC 等转义
     try std.testing.expect(std.mem.indexOf(u8, text, "\x1b[") == null);
+}
+
+test "复制：软换行选区不得插入硬换行" {
+    const term = try newTerm(10, 5);
+    defer term.destroy();
+    // 26 个字符在 10 列下自动折成 3 行，中间没有真实换行。
+    term.feed("abcdefghijklmnopqrstuvwxyz");
+    try term.update();
+    try std.testing.expect(term.selectRange(0, 0, 5, 2));
+
+    var writer: std.Io.Writer.Allocating = .init(alloc);
+    defer writer.deinit();
+    try std.testing.expect(try term.copySelection(&writer.writer));
+    try std.testing.expectEqualStrings("abcdefghijklmnopqrstuvwxyz", writer.written());
+}
+
+test "复制：真实硬换行必须保留" {
+    const term = try newTerm(10, 3);
+    defer term.destroy();
+    term.feed("one\r\ntwo");
+    try term.update();
+    try std.testing.expect(term.selectRange(0, 0, 2, 1));
+
+    var writer: std.Io.Writer.Allocating = .init(alloc);
+    defer writer.deinit();
+    try std.testing.expect(try term.copySelection(&writer.writer));
+    try std.testing.expectEqualStrings("one\ntwo", writer.written());
 }
 
 test "选区：selectRange 后复制只包含选区内容" {

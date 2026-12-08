@@ -370,6 +370,98 @@ if start_app "$D"; then
   stop_app
 fi
 
+# ---- W 默认 save_to_clipboard=false：双击只写 PRIMARY，不动 CLIPBOARD ----
+: >"$OUT/empty.toml"
+if command -v xclip >/dev/null 2>&1; then
+  printf 'SEED2' | xclip -selection clipboard 2>/dev/null
+  D="$OUT/extra-savefalse.dump"
+  if start_app_cfg "$D" "$OUT/empty.toml"; then
+    xdotool type --window "$WID" "echo WORD1 WORD2"
+    xdotool key --window "$WID" Return
+    sleep 0.8
+    xdotool mousemove --window "$WID" 12 24
+    xdotool click --repeat 2 --delay 120 1
+    sleep 0.6
+    clip=$(timeout 3 xclip -o -selection clipboard 2>/dev/null | tr -d '\n')
+    pri=$(timeout 3 xclip -o -selection primary 2>/dev/null | tr -d '\n')
+    if [ "$clip" = "SEED2" ] && [ "$pri" = "WORD1" ]; then
+      pass "W-default-save-to-clipboard-false"
+    else
+      fail "W-default-save-to-clipboard-false" "CLIPBOARD=[$clip] PRIMARY=[$pri]"
+    fi
+    stop_app
+  fi
+fi
+
+# ---- X 默认右键 ExpandSelection：双击选词后右键扩展选区 ----
+D="$OUT/extra-right-expand.dump"
+if start_app_cfg "$D" "$OUT/empty.toml"; then
+  xdotool type --window "$WID" "echo WORD1 WORD2"
+  xdotool key --window "$WID" Return
+  sleep 0.8
+  xdotool mousemove --window "$WID" 12 24
+  xdotool click --repeat 2 --delay 120 1
+  sleep 0.4
+  # 右键点在 WORD2 内，默认动作应把选区从 WORD1 起点扩到 WORD2
+  xdotool mousemove --window "$WID" 84 24
+  xdotool click 3
+  sleep 0.6
+  pri=$(timeout 3 xclip -o -selection primary 2>/dev/null | tr -d '\n')
+  case "$pri" in
+    *WORD1*WORD2*) pass "X-right-click-expands-selection" ;;
+    *) fail "X-right-click-expands-selection" "PRIMARY=[$pri]" ;;
+  esac
+  stop_app
+fi
+
+# ---- W2 双击后继续拖动：语义选区应扩展到目标词 ----
+D="$OUT/extra-word-drag.dump"
+if start_app_cfg "$D" "$OUT/empty.toml"; then
+  xdotool type --window "$WID" "echo WORD1 WORD2"
+  xdotool key --window "$WID" Return
+  sleep 0.8
+  xdotool mousemove --window "$WID" 12 24
+  xdotool click 1
+  sleep 0.1
+  xdotool mousedown 1
+  xdotool mousemove --window "$WID" 84 24
+  xdotool mouseup 1
+  sleep 0.6
+  pri=$(timeout 3 xclip -o -selection primary 2>/dev/null | tr -d '\n')
+  case "$pri" in
+    *WORD1*WORD2*) pass "W2-double-click-drag-semantic" ;;
+    *) fail "W2-double-click-drag-semantic" "PRIMARY=[$pri]" ;;
+  esac
+  stop_app
+fi
+
+# ---- X2 Ctrl+拖动：矩形块选区不应包含两行之间的整段文本 ----
+D="$OUT/extra-block-select.dump"
+if start_app_cfg "$D" "$OUT/empty.toml"; then
+  xdotool type --window "$WID" "printf 'ABCDEF\\nGHIJKL\\n'"
+  xdotool key --window "$WID" Return
+  sleep 0.8
+  xdotool mousemove --window "$WID" 12 24
+  xdotool keydown ctrl
+  xdotool mousedown 1
+  xdotool mousemove --window "$WID" 28 40
+  xdotool mouseup 1
+  xdotool keyup ctrl
+  sleep 0.6
+  pri=$(timeout 3 xclip -o -selection primary 2>/dev/null | tr -d '\n')
+  case "$pri" in
+    *BCD*HIJ*)
+      if [ "${pri#*EF}" != "$pri" ]; then
+        fail "X2-ctrl-block-selection" "矩形选区包含行尾 EF：[$pri]"
+      else
+        pass "X2-ctrl-block-selection"
+      fi
+      ;;
+    *) fail "X2-ctrl-block-selection" "PRIMARY=[$pri]" ;;
+  esac
+  stop_app
+fi
+
 # ---- L 配置鼠标绑定：Right = Paste ----
 cat >"$OUT/mouse.toml" <<'TOMLEOF'
 [[mouse.bindings]]

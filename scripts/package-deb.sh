@@ -68,8 +68,9 @@ echo "== 依赖 =="
 # 它们的包名跨发行版不稳定（bookworm 的 libglib2.0-0/gobject-2.0-0
 # vs trixie 的 *-t64），写死会导致包在别的发行版上装不上。
 DEPS="libc6, libx11-6, libxext6, libfontconfig1, libfreetype6, libgl1, libglx0"
-# 输入法可选：装了才启用 IBus 内联预编辑
-RECOMMENDS="libibus-1.0-5"
+# 输入法可选。优先完整 ibus 包：自编 ibus 包会满足该候选，避免再拉系统
+# libibus-1.0-5；没有 ibus 时回退到仅库包。
+RECOMMENDS="ibus | libibus-1.0-5"
 
 SIZE=$(du -sk "$STAGE" | cut -f1)
 cat >"$STAGE/DEBIAN/control" <<EOF

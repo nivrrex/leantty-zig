@@ -30,7 +30,7 @@ backend = "auto"              # auto | cpu | gpu（gpu = 字形进图集直画�
 blink = false                 # 光标闪烁（默认关）
 
 [selection]
-save_to_clipboard = true
+save_to_clipboard = false     # 拖选/双击时是否同时写 CLIPBOARD（alacritty 默认 false）
 # 双击选词的边界字符（与 alacritty 同义）
 semantic_escape_chars = ",│`|:\"' ()[]{}<>"
 

@@ -266,6 +266,50 @@ pub const Wrapper = struct {
     /// 返回是否创建成功；选区会写进 screen.selection，渲染状态据此高亮。
     /// 选区锚点（页面坐标，滚动后不会漂移）。
     pub const Anchor = gh.Pin;
+    pub const SelectionRange = struct { start: gh.Pin, end: gh.Pin };
+
+    fn orderedRange(a: gh.Pin, b: gh.Pin) SelectionRange {
+        return if (a.before(b)) .{ .start = a, .end = b } else .{ .start = b, .end = a };
+    }
+
+    pub fn selectionRange(self: *const Wrapper) ?SelectionRange {
+        const sel = self.term.screens.active.selection orelse return null;
+        return orderedRange(sel.start(), sel.end());
+    }
+
+    pub fn wordRangeAt(self: *Wrapper, x: u16, y: u16) ?SelectionRange {
+        const screen = self.term.screens.active;
+        const pin = pinAt(&screen.pages, x, y) orelse return null;
+        if (self.word_boundary_count == 0) self.setEscapeChars("");
+        const sel = screen.selectWord(pin, self.word_boundaries[0..self.word_boundary_count]) orelse return null;
+        return orderedRange(sel.start(), sel.end());
+    }
+
+    pub fn lineRangeAt(self: *Wrapper, x: u16, y: u16) ?SelectionRange {
+        const screen = self.term.screens.active;
+        const pin = pinAt(&screen.pages, x, y) orelse return null;
+        const sel = screen.selectLine(.{ .pin = pin }) orelse return null;
+        return orderedRange(sel.start(), sel.end());
+    }
+
+    pub fn setSelectionRange(self: *Wrapper, range: SelectionRange, rect: bool) void {
+        const screen = self.term.screens.active;
+        if (screen.selection) |old| old.deinit(screen);
+        screen.selection = gh.Selection.init(range.start, range.end, rect);
+        self.rs.dirty = .full;
+    }
+
+    /// 从当前选区起点扩展到 viewport 内的 (x, y)（右键 ExpandSelection 用）。
+    pub fn extendSelectionTo(self: *Wrapper, x: u16, y: u16) bool {
+        const screen = self.term.screens.active;
+        const sel = screen.selection orelse return false;
+        const end = pinAt(&screen.pages, x, y) orelse return false;
+        const start = sel.start();
+        if (screen.selection) |old| old.deinit(screen);
+        screen.selection = gh.Selection.init(start, end, false);
+        self.rs.dirty = .full;
+        return true;
+    }
 
     /// 把 viewport 坐标转成页面锚点（按下鼠标时抓一次）。
     pub fn selectAnchor(self: *const Wrapper, x: u16, y: u16) ?Anchor {
@@ -274,10 +318,14 @@ pub const Wrapper = struct {
 
     /// 从页面锚点扩展到 (x, y)（viewport 坐标），用于拖选过程中滚动后继续扩展。
     pub fn selectFromAnchor(self: *Wrapper, anchor: Anchor, x: u16, y: u16) bool {
+        return self.selectFromAnchorMode(anchor, x, y, false);
+    }
+
+    pub fn selectFromAnchorMode(self: *Wrapper, anchor: Anchor, x: u16, y: u16, rect: bool) bool {
         const screen = self.term.screens.active;
         const end = pinAt(&screen.pages, x, y) orelse return false;
         if (screen.selection) |old| old.deinit(screen);
-        screen.selection = gh.Selection.init(anchor, end, false);
+        screen.selection = gh.Selection.init(anchor, end, rect);
         self.rs.dirty = .full;
         return true;
     }
@@ -344,7 +392,9 @@ pub const Wrapper = struct {
 
         var formatter: gh.formatter.TerminalFormatter = .init(&self.term, .{
             .emit = .plain,
-            .unwrap = false,
+            // 复制应按逻辑行处理：终端宽度导致的软换行不能变成硬换行，
+            // 否则长行拖选/全选复制后会被插入并不存在的换行。
+            .unwrap = true,
             .trim = true,
         });
         formatter.content = .{ .selection = sel };

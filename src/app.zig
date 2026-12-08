@@ -59,8 +59,8 @@ pub const Config = struct {
     cursor_style: ?config.CursorStyle = null,
     /// [scrolling] multiplier
     scroll_multiplier: u32 = 3,
-    /// [selection] save_to_clipboard
-    save_to_clipboard: bool = true,
+    /// [selection] save_to_clipboard（alacritty 默认 false）
+    save_to_clipboard: bool = false,
     /// [window] position
     window_x: ?i32 = null,
     window_y: ?i32 = null,
@@ -98,7 +98,7 @@ pub const Config = struct {
         self.cursor_blink = false;
         self.cursor_style = null;
         self.live_reload = true;
-        self.save_to_clipboard = true;
+        self.save_to_clipboard = false;
         self.colors_bg = null;
         self.colors_fg = null;
         self.colors_cursor = null;
@@ -223,7 +223,7 @@ pub fn run(alloc: std.mem.Allocator, cfg_in: Config, cfg_src: ?*config.Config) !
     const vt_colors = if (cfg_src) |src| vtcolors.of(src) else vtcolors.ofConfig(&cfg);
     const term = try vt.Wrapper.createWithColors(alloc, cfg.cols, cfg.rows, cfg.scrollback_lines, vt_colors);
     defer term.destroy();
-    if (cfg.selection_escape_chars) |chars| term.setEscapeChars(chars);
+    term.setEscapeChars(cfg.selection_escape_chars orelse config.default_semantic_escape_chars);
 
     defer rend.deinit();
     // 只重画幽灵态标脏的行：稀疏更新（打字、光标移动）实测快一个数量级以上，
@@ -526,7 +526,7 @@ var last_cursor_report: ?struct { x: u32, y: u32 } = null;
 var last_painted_cursor: ?struct { x: u32, y: u32, visible: bool } = null;
 var last_sb: struct { total: usize, offset: usize, len: usize } = .{ .total = 0, .offset = 0, .len = 0 };
 /// [selection] save_to_clipboard：拖拽选中时是否同时写 CLIPBOARD。
-var save_to_clipboard: bool = true;
+var save_to_clipboard: bool = false;
 /// [scrolling] multiplier：滚轮一格滚多少行
 var scroll_multiplier: u32 = 3;
 /// 动态标题开关与上次设置的标题
@@ -683,6 +683,10 @@ fn handleKey(
             .paste => {
                 if (clip_ctx) |ctx| _ = x11.tty_clipboard_request(ctx, 0);
             },
+            .paste_selection => {
+                if (clip_ctx) |ctx| _ = x11.tty_clipboard_request(ctx, 1);
+            },
+            .expand_selection => {},
             .scroll_page_up => term.scrollDelta(-@as(isize, term.rows())),
             .scroll_page_down => term.scrollDelta(@as(isize, term.rows())),
             .scroll_top => term.scrollTop(),
@@ -1088,6 +1092,10 @@ fn keyMatches(spec_key: []const u8, keysym: c_uint) bool {
 /// 拖拽选区状态：按下时的起始格。
 const Cell = struct { x: u16, y: u16 };
 
+const DragMode = enum { none, simple, word, line };
+var drag_mode: DragMode = .none;
+var drag_range: ?vt.Wrapper.SelectionRange = null;
+var drag_rect = false;
 var drag_start: ?vt.Wrapper.Anchor = null;
 /// 本次左键按下时的格子。松开时若还停在同一格，就是"单击"——不建选区、不写剪贴板。
 /// 早前单击也会建 1 格选区，配合 `[selection] save_to_clipboard = true` 就把它写进 CLIPBOARD，
@@ -1164,6 +1172,35 @@ fn sendMouse(
     if (writer.written().len > 0) writePty(p, writer.written());
 }
 
+fn extendDrag(term: *vt.Wrapper, x: i32, y: i32) void {
+    const cx: u16 = @intCast(@max(x, 0));
+    const cy: u16 = @intCast(@max(y, 0));
+    switch (drag_mode) {
+        .none => {},
+        .simple => {
+            if (drag_start) |anchor| _ = term.selectFromAnchorMode(anchor, cx, cy, drag_rect);
+        },
+        .word => {
+            const anchor = drag_range orelse return;
+            const cur = term.wordRangeAt(cx, cy) orelse return;
+            if (cur.start.before(anchor.start)) {
+                term.setSelectionRange(.{ .start = cur.start, .end = anchor.end }, false);
+            } else {
+                term.setSelectionRange(.{ .start = anchor.start, .end = cur.end }, false);
+            }
+        },
+        .line => {
+            const anchor = drag_range orelse return;
+            const cur = term.lineRangeAt(cx, cy) orelse return;
+            if (cur.start.before(anchor.start)) {
+                term.setSelectionRange(.{ .start = cur.start, .end = anchor.end }, false);
+            } else {
+                term.setSelectionRange(.{ .start = anchor.start, .end = cur.end }, false);
+            }
+        },
+    }
+}
+
 fn handleMotion(
     term: *vt.Wrapper,
     p: *pty.Pty,
@@ -1172,7 +1209,8 @@ fn handleMotion(
     pixel_w: u32,
     pixel_h: u32,
 ) void {
-    if (term.mouseReporting()) {
+    const shift = (ev.state & x11.shift_mask) != 0;
+    if (term.mouseReporting() and !shift) {
         // 1002=按键期间上报 motion，1003=任何 motion 都上报
         const any_motion = term.mode(.mouse_event_any);
         const button_motion = term.mode(.mouse_event_button);
@@ -1181,7 +1219,7 @@ fn handleMotion(
         }
         return;
     }
-    const anchor = drag_start orelse return;
+    if (drag_mode == .none) return;
     const cur = cellOf(ev.x, ev.y);
     const rows: i32 = @intCast(term.rows());
     // 指针越过视口上下边界：先滚一行，再把选区扩展到边界格
@@ -1197,7 +1235,7 @@ fn handleMotion(
         drag_edge = 0;
         drag_edge_cell = cur;
     }
-    _ = term.selectFromAnchor(anchor, @intCast(@max(drag_edge_cell.x, 0)), @intCast(@max(drag_edge_cell.y, 0)));
+    extendDrag(term, drag_edge_cell.x, drag_edge_cell.y);
 }
 
 fn handleButtonRelease(
@@ -1209,34 +1247,49 @@ fn handleButtonRelease(
     pixel_h: u32,
 ) void {
     const button: u8 = @intCast(ev.button);
-    if (term.mouseReporting()) {
-        mouse_down = false;
+    const shift = (ev.state & x11.shift_mask) != 0;
+    mouse_down = false;
+    if (term.mouseReporting() and !shift) {
         sendMouse(term, p, writer, ev, pixel_w, pixel_h, .release, gbuttonFor(button), false);
         return;
     }
-    const anchor = drag_start orelse return;
-    drag_start = null;
-    drag_edge = 0;
-    if (ev.button != 1) {
+
+    if (button != 1 and button != 3) {
+        drag_start = null;
+        drag_edge = 0;
         drag_press_cell = null;
         return;
     }
-    const cur = cellOf(ev.x, ev.y);
-    // 单击（按下与松开都在同一格）：只当作"清选区"，不建 1 格选区、不碰剪贴板。
-    if (drag_press_cell) |pc| {
-        drag_press_cell = null;
-        if (pc.x == cur.x and pc.y == cur.y) return;
-    }
-    if (term.selectFromAnchor(anchor, @intCast(@max(cur.x, 0)), @intCast(@max(cur.y, 0)))) {
-        if (save_to_clipboard) copySelectionTo(term, writer, 0);
-        var local_writer: std.Io.Writer.Allocating = .init(term.alloc);
-        defer local_writer.deinit();
-        copySelectionTo(term, &local_writer, 1);
-    }
-}
 
-fn copyCurrentSelection(term: *vt.Wrapper, writer: *std.Io.Writer.Allocating, which: c_int) void {
-    copySelectionTo(term, writer, which);
+    if (button == 1) {
+        if (drag_mode == .simple) {
+            if (drag_start) |anchor| {
+                const cur = cellOf(ev.x, ev.y);
+                // 单击（按下与松开都在同一格）：只清选区，不建立 1 格选区。
+                if (drag_press_cell) |pc| {
+                    if (pc.x == cur.x and pc.y == cur.y) {
+                        term.clearSelection();
+                    } else {
+                        _ = term.selectFromAnchorMode(anchor, @intCast(@max(cur.x, 0)), @intCast(@max(cur.y, 0)), drag_rect);
+                    }
+                } else {
+                    _ = term.selectFromAnchorMode(anchor, @intCast(@max(cur.x, 0)), @intCast(@max(cur.y, 0)), drag_rect);
+                }
+            }
+        }
+    }
+    drag_mode = .none;
+    drag_range = null;
+    drag_rect = false;
+    drag_start = null;
+    drag_edge = 0;
+    drag_press_cell = null;
+
+    // alacritty 在左键/右键释放时才复制，避免按下即污染剪贴板。
+    if (term.hasSelection()) {
+        if (save_to_clipboard) copySelectionTo(term, writer, 0);
+        copySelectionTo(term, writer, 1);
+    }
 }
 
 /// 复制当前选区到指定 selection（0=CLIPBOARD, 1=PRIMARY）。
@@ -1368,7 +1421,7 @@ fn reloadConfig(
     }
     keybindings = next.keybindings;
     mouse_bindings = next.mouse_bindings;
-    term.setEscapeChars(next.selection_escape_chars orelse "");
+    term.setEscapeChars(next.selection_escape_chars orelse config.default_semantic_escape_chars);
 
     // 3) 字体：字号/家族/样式/合成粗体变了才重建渲染器（字形缓存在渲染器里，必须换掉）
     const font_changed = next.font_size != cfg.font_size or
@@ -1535,14 +1588,23 @@ fn handleButton(
 ) void {
     const button: u8 = @intCast(ev.button);
     const is_wheel = button == 4 or button == 5;
+    const shift = (ev.state & x11.shift_mask) != 0;
+    const ctrl = (ev.state & x11.control_mask) != 0;
+    const pos = cellOf(ev.x, ev.y);
 
-    if (term.mouseReporting()) {
+    // 开启鼠标上报时，Shift 强制回到本地选择语义（alacritty 同口径）。
+    if (term.mouseReporting() and !shift) {
         mouse_down = true;
         sendMouse(term, p, writer, ev, pixel_w, pixel_h, .press, gbuttonFor(button), false);
         return;
     }
 
-    // 鼠标绑定（[[mouse.bindings]]）：Right/Middle/Left → Copy/Paste
+    if (button == 2 or button == 3) {
+        // 换按键会重置连击链；滚轮不参与连击状态。
+        last_click = .{ .cell = pos, .ms = nowMs(), .count = 0 };
+    }
+
+    // 鼠标绑定（[[mouse.bindings]]）优先于默认行为。
     const btn_name = switch (button) {
         1 => "Left",
         2 => "Middle",
@@ -1551,7 +1613,7 @@ fn handleButton(
         5 => "WheelDown",
         else => "",
     };
-    if (btn_name.len > 0 and !term.mouseReporting()) {
+    if (btn_name.len > 0) {
         for (mouse_bindings) |mb| {
             if (!std.ascii.eqlIgnoreCase(mb.button, btn_name)) continue;
             if (keybind.actionFromName(mb.action)) |act| {
@@ -1560,65 +1622,74 @@ fn handleButton(
                     .paste => {
                         if (clip_ctx) |ctx| _ = x11.tty_clipboard_request(ctx, 0);
                     },
-                    else => {},
+                    .paste_selection => {
+                        if (clip_ctx) |ctx| _ = x11.tty_clipboard_request(ctx, 1);
+                    },
+                    .expand_selection => _ = term.extendSelectionTo(pos.x, pos.y),
+                    .scroll_page_up => term.scrollDelta(-@as(isize, term.rows())),
+                    .scroll_page_down => term.scrollDelta(@as(isize, term.rows())),
+                    .scroll_top => term.scrollTop(),
+                    .scroll_bottom => term.scrollBottom(),
+                    .quit => std.process.exit(0),
                 }
                 return;
             }
         }
     }
 
-    // 左键：连击检测 / 拖拽选区
-    if (button == 1) {
-        const pos = cellOf(ev.x, ev.y);
-        const now = nowMs();
-        const same_cell = pos.x == last_click.cell.x and pos.y == last_click.cell.y;
-        last_click = if (same_cell and now - last_click.ms < 400)
-            .{ .cell = pos, .ms = now, .count = last_click.count + 1 }
-        else
-            .{ .cell = pos, .ms = now, .count = 1 };
+    // 右缘滚动条条带：不当作选区起点。
+    if (button == 1 and onScrollbar(ev.x, pixel_w)) return;
 
-        if (last_click.count == 2 and term.selectWordAt(pos.x, pos.y)) {
-            drag_start = null;
-            drag_press_cell = null;
-            // `[selection] save_to_clipboard = true` 时双击也要写 CLIPBOARD：
-            // 右键绑的是 "Paste"（读 CLIPBOARD），只写 PRIMARY 的话粘出来的是上一次的旧内容。
-            if (save_to_clipboard) copySelectionTo(term, writer, 0);
-            copyCurrentSelection(term, writer, 1);
-            return;
-        }
-        if (last_click.count >= 3 and term.selectLineAt(pos.x, pos.y)) {
-            drag_start = null;
-            drag_press_cell = null;
-            if (save_to_clipboard) copySelectionTo(term, writer, 0);
-            copyCurrentSelection(term, writer, 1);
-            return;
-        }
-
-        drag_start = term.selectAnchor(@intCast(pos.x), @intCast(pos.y));
-        drag_press_cell = pos;
-        drag_edge = 0;
-        term.clearSelection();
+    // alacritty 默认：右键 ExpandSelection，中键 PasteSelection。
+    if (button == 3) {
+        if (term.hasSelection()) _ = term.extendSelectionTo(pos.x, pos.y);
+        return;
+    }
+    if (button == 2) {
+        if (clip_ctx) |ctx| _ = x11.tty_clipboard_request(ctx, 1);
         return;
     }
 
-    // 右缘滚动条条带：不当作选区起点（与 Rust 版 hit_scrollbar 同口径）
-    if (!term.mouseReporting() and button == 1 and onScrollbar(ev.x, pixel_w)) return;
-
-    // 中键：惯例是粘贴 PRIMARY（未开启鼠标上报时）
-    if (!term.mouseReporting() and button == 2) {
-        _ = x11.tty_clipboard_request(clip_ctx orelse return, 1);
+    if (is_wheel) {
+        const step: isize = @intCast(scroll_multiplier);
+        term.scrollDelta(if (button == 4) -step else step);
         return;
     }
+    if (button != 1) return;
 
-    if (!term.mouseReporting()) {
-        if (is_wheel) {
-            const step: isize = @intCast(scroll_multiplier);
-            term.scrollDelta(if (button == 4) -step else step);
-        }
+    // 左键：连击检测 / 拖拽选区。alacritty 以 400ms 且同一按键判定连击。
+    const now = nowMs();
+    last_click = if (now - last_click.ms < 400)
+        .{ .cell = pos, .ms = now, .count = last_click.count + 1 }
+    else
+        .{ .cell = pos, .ms = now, .count = 1 };
+
+    if (!ctrl and last_click.count == 2 and term.selectWordAt(pos.x, pos.y)) {
+        drag_start = null;
+        drag_press_cell = null;
+        drag_mode = .word;
+        drag_range = term.selectionRange();
+        drag_rect = false;
         return;
     }
+    if (!ctrl and last_click.count == 3 and term.selectLineAt(pos.x, pos.y)) {
+        drag_start = null;
+        drag_press_cell = null;
+        drag_mode = .line;
+        drag_range = term.selectionRange();
+        drag_rect = false;
+        return;
+    }
+    // alacritty 第四次点击回到 Click，而不是一直按三击处理。
+    if (last_click.count > 3) last_click.count = 1;
 
-    // 走到这里说明未开启上报：滚轮已在上面的分支处理
+    drag_mode = .simple;
+    drag_range = null;
+    drag_rect = ctrl;
+    drag_start = term.selectAnchor(@intCast(pos.x), @intCast(pos.y));
+    drag_press_cell = pos;
+    drag_edge = 0;
+    term.clearSelection();
 }
 
 /// 快照 dump：格式与 Rust 侧 APP_DUMP_SNAPSHOT 逐字一致，e2e 断言按此解析。
