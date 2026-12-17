@@ -206,8 +206,8 @@ pub const Renderer = struct {
         if (scrollbarThumb(self.sb_total, self.sb_offset, self.sb_len, self.fb_h)) |thumb| {
             const bar_w = @min(scrollbar_width, self.fb_w);
             const x = self.fb_w - bar_w;
-            self.fillRect(x, 0, bar_w, self.fb_h, mix(default_bg, default_fg, 50));
-            self.fillRect(x, thumb.y, bar_w, thumb.h, default_fg);
+            self.fillRect(x, 0, bar_w, self.fb_h, mix(default_bg, default_fg, 25));
+            self.fillRect(x, thumb.y, bar_w, thumb.h, mix(default_bg, default_fg, 75));
         }
 
         self.prev_cursor = cur_cursor;
@@ -865,8 +865,8 @@ pub const Renderer = struct {
         if (scrollbarThumb(self.sb_total, self.sb_offset, self.sb_len, pixel_h)) |thumb| {
             const bar_w = @min(scrollbar_width, pixel_w);
             const x0 = pixel_w - bar_w;
-            sink.rect(x0, 0, bar_w, pixel_h, mix(default_bg, default_fg, 50));
-            sink.rect(x0, thumb.y, bar_w, thumb.h, default_fg);
+            sink.rect(x0, 0, bar_w, pixel_h, mix(default_bg, default_fg, 25));
+            sink.rect(x0, thumb.y, bar_w, thumb.h, mix(default_bg, default_fg, 75));
         }
     }
 

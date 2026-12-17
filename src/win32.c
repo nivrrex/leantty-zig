@@ -874,6 +874,15 @@ static void blit_glyph(struct w32_ctx *c, const glyph_entry *g, int x, int y,
 
 #define SCROLLBAR_WIDTH_PX 12
 
+static uint32_t mix_rgb(uint32_t bg, uint32_t fg, unsigned pct) {
+    uint32_t rb = (bg >> 16) & 0xFF, gb = (bg >> 8) & 0xFF, bb = bg & 0xFF;
+    uint32_t rf = (fg >> 16) & 0xFF, gf = (fg >> 8) & 0xFF, bf = fg & 0xFF;
+    uint32_t r = (rb * (100 - pct) + rf * pct) / 100;
+    uint32_t g = (gb * (100 - pct) + gf * pct) / 100;
+    uint32_t b = (bb * (100 - pct) + bf * pct) / 100;
+    return (r << 16) | (g << 8) | b;
+}
+
 void w32_present(void *ctx, const w32_cell *cells, int cols, int rows,
                  int cursor_x, int cursor_y, int anchor_x, int anchor_y, int focused,
                  uint32_t default_fg,
@@ -983,20 +992,19 @@ void w32_present(void *ctx, const w32_cell *cells, int cols, int rows,
     if (sb_thumb_h > 0) {
         int bar_w = SCROLLBAR_WIDTH_PX;
         if (bar_w > total_w) bar_w = total_w;
-        uint32_t tr = ((((default_fg >> 16) & 0xFF) + ((default_bg >> 16) & 0xFF)) / 2) << 16 |
-                      (((((default_fg >> 8) & 0xFF) + ((default_bg >> 8) & 0xFF)) / 2) << 8) |
-                      ((((default_fg & 0xFF) + (default_bg & 0xFF)) / 2));
+        uint32_t tr = mix_rgb(default_bg, default_fg, 25);
+        uint32_t tb = mix_rgb(default_bg, default_fg, 75);
         fill_rect(c, total_w - bar_w, 0, bar_w, need_h, tr);
         int ty = sb_thumb_y;
         int th = sb_thumb_h;
         if (ty < 0) ty = 0;
         if (ty + th > need_h) th = need_h - ty;
-        fill_rect(c, total_w - bar_w, ty, bar_w, th, default_fg & 0xFFFFFF);
+        fill_rect(c, total_w - bar_w, ty, bar_w, th, tb);
     }
 
     HDC dc = GetDC(c->hwnd);
     if (dc) {
-        BitBlt(dc, 0, 0, need_w, need_h, c->mem_dc, 0, 0, SRCCOPY);
+        BitBlt(dc, 0, 0, total_w, need_h, c->mem_dc, 0, 0, SRCCOPY);
         ReleaseDC(c->hwnd, dc);
     }
 }
