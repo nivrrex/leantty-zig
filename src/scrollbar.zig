@@ -24,6 +24,17 @@ pub fn thumb(total: usize, offset: usize, len: usize, pixels: u32) ?Thumb {
     return .{ .y = y, .h = h };
 }
 
+/// 像素 y（轨道内）→ scrollback offset（0 = 顶部，total-len = 底部）。
+/// 与 thumb() 使用同一 total/offset/len 口径；越界 y 自动夹到轨道范围。
+pub fn offsetForY(y: u32, total: usize, len: usize, pixels: u32) usize {
+    if (pixels == 0 or total <= len) return 0;
+    const max_off = total - len;
+    if (pixels <= 1) return 0;
+    const yv: u64 = @intCast(@min(y, pixels - 1));
+    const off: u64 = (yv * @as(u64, @intCast(max_off))) / @as(u64, @intCast(pixels - 1));
+    return @intCast(@min(off, @as(u64, @intCast(max_off))));
+}
+
 /// 像素 x 是否落在右缘条带内（用于"点在滚动条上不要开始选区"）。
 pub fn hitsBar(pixel_x: i64, pixel_w: u32) bool {
     if (pixel_w <= width) return false;
@@ -49,4 +60,13 @@ test "命中测试：右缘 12px 算条带" {
     try std.testing.expect(hitsBar(1088, 1100)); // 1100-12 = 1088
     try std.testing.expect(!hitsBar(1087, 1100));
     try std.testing.expect(!hitsBar(0, 8)); // 窗口比条带还窄时不判命中
+}
+
+test "像素 y 映射到 scrollback offset" {
+    try std.testing.expectEqual(@as(usize, 0), offsetForY(0, 130, 30, 600));
+    try std.testing.expectEqual(@as(usize, 50), offsetForY(300, 130, 30, 600));
+    try std.testing.expectEqual(@as(usize, 100), offsetForY(600, 130, 30, 600));
+    try std.testing.expectEqual(@as(usize, 100), offsetForY(999, 130, 30, 600));
+    try std.testing.expectEqual(@as(usize, 0), offsetForY(100, 30, 30, 600));
+    try std.testing.expectEqual(@as(usize, 0), offsetForY(100, 130, 30, 0));
 }

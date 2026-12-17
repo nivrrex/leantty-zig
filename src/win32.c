@@ -885,10 +885,11 @@ void w32_present(void *ctx, const w32_cell *cells, int cols, int rows,
 
     int need_w = cols * c->cell_w;
     int need_h = rows * c->cell_h;
-    if (ensure_buffer(c, need_w, need_h) != 0) return;
+    int total_w = need_w + SCROLLBAR_WIDTH_PX;
+    if (ensure_buffer(c, total_w, need_h) != 0) return;
 
-    /* 先整屏铺默认背景（比逐格填更省：绝大多数格子是默认色）。 */
-    fill_rect(c, 0, 0, need_w, need_h, default_bg);
+    /* 先整屏铺默认背景（含右侧滚动条槽，避免文字被滚动条覆盖）。 */
+    fill_rect(c, 0, 0, total_w, need_h, default_bg);
 
     int show_cursor = cursor_x >= 0 && cursor_x < cols &&
                       cursor_y >= 0 && cursor_y < rows;
@@ -971,7 +972,7 @@ void w32_present(void *ctx, const w32_cell *cells, int cols, int rows,
         }
     }
 
-    c->drawn_w = need_w;
+    c->drawn_w = total_w;
     c->drawn_h = need_h;
     c->have_frame = 1;
     c->cursor_x = cursor_x;
@@ -981,16 +982,16 @@ void w32_present(void *ctx, const w32_cell *cells, int cols, int rows,
      * sb_thumb_h <= 0 表示没有滚动区（内容不超一屏）。 */
     if (sb_thumb_h > 0) {
         int bar_w = SCROLLBAR_WIDTH_PX;
-        if (bar_w > need_w) bar_w = need_w;
+        if (bar_w > total_w) bar_w = total_w;
         uint32_t tr = ((((default_fg >> 16) & 0xFF) + ((default_bg >> 16) & 0xFF)) / 2) << 16 |
                       (((((default_fg >> 8) & 0xFF) + ((default_bg >> 8) & 0xFF)) / 2) << 8) |
                       ((((default_fg & 0xFF) + (default_bg & 0xFF)) / 2));
-        fill_rect(c, need_w - bar_w, 0, bar_w, need_h, tr);
+        fill_rect(c, total_w - bar_w, 0, bar_w, need_h, tr);
         int ty = sb_thumb_y;
         int th = sb_thumb_h;
         if (ty < 0) ty = 0;
         if (ty + th > need_h) th = need_h - ty;
-        fill_rect(c, need_w - bar_w, ty, bar_w, th, default_fg & 0xFFFFFF);
+        fill_rect(c, total_w - bar_w, ty, bar_w, th, default_fg & 0xFFFFFF);
     }
 
     HDC dc = GetDC(c->hwnd);
@@ -1014,7 +1015,7 @@ static void push_resize(struct w32_ctx *c) {
     e.type = W32_EV_RESIZE;
     e.cols = c->cols;
     e.rows = c->rows;
-    e.width = c->cols * c->cell_w;
+    e.width = c->cols * c->cell_w + SCROLLBAR_WIDTH_PX;
     e.height = c->rows * c->cell_h;
     push_event(c, &e);
 }
@@ -1024,7 +1025,9 @@ static void recompute_grid(struct w32_ctx *c, int *out_cols, int *out_rows) {
     GetClientRect(c->hwnd, &rc);
     int w = rc.right - rc.left;
     int h = rc.bottom - rc.top;
-    int cols = c->cell_w > 0 ? w / c->cell_w : 1;
+    int avail_w = w - SCROLLBAR_WIDTH_PX;
+    if (avail_w < 0) avail_w = 0;
+    int cols = c->cell_w > 0 ? avail_w / c->cell_w : 1;
     int rows = c->cell_h > 0 ? h / c->cell_h : 1;
     if (cols < 1) cols = 1;
     if (rows < 1) rows = 1;
@@ -2074,7 +2077,7 @@ void *w32_open(int cols, int rows, int cell_w, int cell_h, const char *title,
 
     c->hwnd = CreateWindowExW(0, L"leantty-w32", L"leantty", WS_OVERLAPPEDWINDOW,
                               CW_USEDEFAULT, CW_USEDEFAULT,
-                              cols * c->cell_w, rows * c->cell_h, NULL, NULL, inst, c);
+                              cols * c->cell_w + SCROLLBAR_WIDTH_PX, rows * c->cell_h, NULL, NULL, inst, c);
     if (!c->hwnd) {
         free(c);
         return NULL;
@@ -2102,7 +2105,7 @@ void *w32_open(int cols, int rows, int cell_w, int cell_h, const char *title,
         RECT rc;
         rc.left = 0;
         rc.top = 0;
-        rc.right = c->cell_w * cols;
+        rc.right = c->cell_w * cols + SCROLLBAR_WIDTH_PX;
         rc.bottom = c->cell_h * rows;
         AdjustWindowRectEx(&rc, WS_OVERLAPPEDWINDOW, FALSE, 0);
         SetWindowPos(c->hwnd, NULL, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
@@ -2296,6 +2299,15 @@ void *w32_fopen_unbuffered(const char *path, const char *mode) {
     if (!f) return NULL;
     setvbuf(f, NULL, _IONBF, 0);
     return f;
+}
+
+int w32_open_url(const char *uri_utf8) {
+    if (!uri_utf8 || !*uri_utf8) return 0;
+    wchar_t *w = utf8_to_wide(uri_utf8);
+    if (!w) return 0;
+    HINSTANCE r = ShellExecuteW(NULL, L"open", w, NULL, NULL, SW_SHOWNORMAL);
+    free(w);
+    return ((INT_PTR)r > 32) ? 1 : 0;
 }
 
 int w32_file_exists(const char *path) {

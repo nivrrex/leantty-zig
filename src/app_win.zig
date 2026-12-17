@@ -18,6 +18,7 @@ const cmdline = @import("cmdline.zig");
 const keybind = @import("keybind.zig");
 const winkey = @import("winkey.zig");
 const sbgeo = @import("scrollbar.zig");
+const hyperlink = @import("hyperlink.zig");
 
 const w32 = struct {
     pub const Cell = extern struct {
@@ -110,6 +111,7 @@ const w32 = struct {
     ) void;
     pub extern fn w32_set_title(ctx: ?*anyopaque, title: [*:0]const u8) void;
     pub extern fn w32_spawn(ctx: ?*anyopaque, cmdline: [*:0]const u8, cwd: ?[*:0]const u8) c_int;
+    pub extern fn w32_open_url(uri: [*:0]const u8) c_int;
     pub extern fn w32_read(ctx: ?*anyopaque, buf: [*]u8, cap: c_int) c_int;
     pub extern fn w32_write(ctx: ?*anyopaque, buf: [*]const u8, len: c_int) c_int;
     pub extern fn w32_alive(ctx: ?*anyopaque) c_int;
@@ -169,6 +171,7 @@ const DragMode = enum { none, simple, word, line };
 var drag_mode: DragMode = .none;
 var drag_range: ?vt.Wrapper.SelectionRange = null;
 var drag_rect = false;
+var scrollbar_drag = false;
 var last_press_count: u32 = 0;
 /// 指针贴住视口上/下边缘：主循环按 ~30ms 节奏继续滚动并扩展。
 var drag_edge: i8 = 0;
@@ -1063,6 +1066,21 @@ fn extendDrag(term: *vt.Wrapper, x: c_int, y: c_int) void {
     }
 }
 
+fn openUri(uri: []const u8) void {
+    if (!hyperlink.allowed(uri) or uri.len == 0 or uri.len >= 4096) return;
+    var buf: [4096]u8 = undefined;
+    @memcpy(buf[0..uri.len], uri);
+    buf[uri.len] = 0;
+    _ = w32.w32_open_url(@ptrCast(&buf));
+}
+
+fn scrollbarDragTo(term: *vt.Wrapper, y: c_int, cell_h: c_int, rows: c_int) void {
+    const sb = term.scrollbar();
+    const track_h: u32 = @intCast(@max(rows, 1) * @max(cell_h, 1));
+    if (sb.total <= sb.len or track_h == 0) return;
+    term.scrollToOffset(sbgeo.offsetForY(@intCast(@max(y, 0)), sb.total, sb.len, track_h));
+}
+
 fn handleMouse(
     term: *vt.Wrapper,
     win: ?*anyopaque,
@@ -1145,9 +1163,30 @@ fn handleMouse(
                 }
                 return;
             }
-            // 右缘滚动条条带：不当作选区起点（与 Linux/Rust 同口径）
-            const pixel_w: i64 = @as(i64, cols) * @as(i64, cell_w);
-            if (sbgeo.hitsBar(@intCast(ev.x), @intCast(@max(pixel_w, 1)))) return;
+            // 右缘滚动条条带：开始拖动，不当作选区起点。
+            const pixel_w: i64 = @as(i64, cols) * @as(i64, cell_w) + @as(i64, sbgeo.width);
+            if (sbgeo.hitsBar(@intCast(ev.x), @intCast(@max(pixel_w, 1)))) {
+                const sb = term.scrollbar();
+                if (sb.total > sb.len) {
+                    scrollbar_drag = true;
+                    scrollbarDragTo(term, ev.y, cell_h, rows);
+                }
+                st.drag.* = false;
+                drag_mode = .none;
+                drag_range = null;
+                drag_rect = false;
+                drag_edge = 0;
+                drag_anchor = null;
+                return;
+            }
+            if (ctrl) {
+                if (term.hyperlinkAt(@intCast(pos.x), @intCast(pos.y))) |uri| {
+                    if (hyperlink.allowed(uri)) {
+                        openUri(uri);
+                        return;
+                    }
+                }
+            }
             const now = nowMs();
             if (now - st.click_ms.* < 400) {
                 st.click_count.* += 1;
@@ -1223,6 +1262,10 @@ fn handleMouse(
             }
         },
         MOUSE_MOTION => {
+            if (scrollbar_drag) {
+                scrollbarDragTo(term, ev.y, cell_h, rows);
+                return;
+            }
             // 只在格子真的变了才建选区：Windows 在按下/抬起之间也会投递"没动"的
             // WM_MOUSEMOVE，若照此调用 selectRange 会留下 1 格选区（黑框），
             // 用户看到的就是"选完文字再点一下，选框不消失"（见 REPORT 6.53）。
@@ -1248,6 +1291,16 @@ fn handleMouse(
             }
         },
         MOUSE_RELEASE => {
+            if (scrollbar_drag) {
+                scrollbar_drag = false;
+                st.drag.* = false;
+                drag_mode = .none;
+                drag_range = null;
+                drag_rect = false;
+                drag_edge = 0;
+                drag_anchor = null;
+                return;
+            }
             if (ev.button == BTN_RIGHT) {
                 drag_edge = 0;
                 if (cfg.save_to_clipboard and term.hasSelection()) copyToClipboard(term, writer);

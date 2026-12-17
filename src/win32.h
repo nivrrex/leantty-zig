@@ -126,6 +126,8 @@ void w32_clipboard_write(const char *utf8, int len);
 int w32_read_file(const char *path, char *buf, int cap);
 /* 文件是否存在（1/0，UTF-8 路径）。 */
 int w32_file_exists(const char *path);
+/* 用系统默认程序打开 URI（ShellExecuteW）；成功返回 1。 */
+int w32_open_url(const char *uri_utf8);
 /* 无缓冲 fopen（诊断落盘用）。 */
 void *w32_fopen_unbuffered(const char *path, const char *mode);
 

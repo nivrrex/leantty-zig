@@ -239,10 +239,10 @@ if start_app "$D" "$L"; then
   assert_no_wake "case6-windowclose-no-wake" "$L"
 fi
 
-# 用例 7：resize 双侧一致（窗口 640x480 像素 → 80x30 格；stty size 一致）
+# 用例 7：resize 双侧一致（窗口 652x480 像素 = 80*8 文本 + 12px 滚动条槽 → 80x30 格；stty size 一致）
 D="$OUT/case7-resize.dump"
 if start_app "$D"; then
-  xdotool windowsize "$WID" 640 480
+  xdotool windowsize "$WID" 652 480
   assert_dump "case7-resize-cols" "$D" "cols=80"
   assert_dump "case7-resize-rows" "$D" "rows=30"
   xdotool type --window "$WID" "stty size"

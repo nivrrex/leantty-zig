@@ -1,5 +1,23 @@
 # 变更记录
 
+## 0.1.29
+
+### 修复
+
+- 右侧滚动条改为预留 12px 专用槽，不再覆盖文本区；Linux/Windows 的窗口尺寸、网格列数和绘制统一扣除滚动条宽度。
+- Linux/Windows 支持拖动滚动条定位到顶部、底部和中间位置，点击滚动条不再触发文本选区。
+
+### 新增（OSC 8 超链接）
+
+- 支持 `Ctrl+左键` 打开 OSC 8 显式超链接。
+- 协议白名单：`http`、`https`、`mailto`、`file`；拒绝 `javascript:`、`data:` 及控制字符 URI。
+- Linux 使用 `xdg-open`，Windows 使用 `ShellExecuteW`。
+
+### 验证
+
+- Linux 单测 93/93；Linux/Windows 交叉构建通过。
+- Linux smoke 7/7、共享 e2e 16/16、附加 e2e 55/55。
+
 ## 0.1.28
 
 ### 修复

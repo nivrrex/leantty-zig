@@ -12,6 +12,7 @@ const toml = @import("toml.zig");
 const framepace = @import("framepace.zig");
 const render = @import("render.zig");
 const paste = @import("paste.zig");
+const hyperlink = @import("hyperlink.zig");
 
 const alloc = std.testing.allocator;
 
@@ -728,6 +729,17 @@ test "OSC 8 超链接：单元格标记 hyperlink" {
     }
     try std.testing.expectEqual(@as(usize, 5), linked);
     try std.testing.expect(!cellAt(term, 6, 0).raw.hyperlink);
+}
+
+test "OSC 8 超链接：读取 URI 并校验协议" {
+    const term = try newTerm(60, 3);
+    defer term.destroy();
+    term.feed("\x1b]8;;https://example.com/x\x1b\\click\x1b]8;;\x1b\\ plain");
+    try term.update();
+    const uri = term.hyperlinkAt(1, 0).?;
+    try std.testing.expectEqualStrings("https://example.com/x", uri);
+    try std.testing.expect(hyperlink.allowed(uri));
+    try std.testing.expect(term.hyperlinkAt(7, 0) == null);
 }
 
 test "V8 自有快照在清屏与终端销毁后不变" {

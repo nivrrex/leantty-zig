@@ -1,6 +1,6 @@
 # 与 alacritty 0.17.0 的差异清单
 
-对比对象：本机安装的 **alacritty 0.17.0**（`/usr/local/bin/alacritty`，`alacritty --version`）与本项目 **0.1.28**。
+对比对象：本机安装的 **alacritty 0.17.0**（`/usr/local/bin/alacritty`，`alacritty --version`）与本项目 **0.1.29**。
 
 证据分三类，每条后面标注：
 
@@ -66,7 +66,7 @@
 |---|---|---|---|
 | vi mode | `Ctrl+Shift+Space` 进入，vi 键位选择/复制 | ❌ | 无 |
 | 搜索 | `Ctrl+Shift+F`，SearchForward/Backward | ❌ | 无 |
-| hints（URL 检测/键盘打开/鼠标悬停） | 有 | ❌ | OSC 8 只画下划线，**不可点击**（ghostty 不导出 URI） |
+| hints（URL 检测/键盘打开/鼠标悬停） | 有 | ❌ | OSC 8 支持 `Ctrl+左键` 打开（`http/https/mailto/file` 白名单）；裸 URL 检测与键盘 hints 未实现 |
 | 响铃 | 视觉动画 / 执行命令 / 颜色可配 | ❌ | BEL 被忽略，静默 |
 | 配置热载 | 默认开启 | ✅ 已实现（0.1.22，两平台） | |
 | `[env]` 注入 | 有 | ❌ | |

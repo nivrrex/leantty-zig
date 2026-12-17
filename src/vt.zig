@@ -243,6 +243,25 @@ pub const Wrapper = struct {
         self.term.scrollViewport(.bottom);
     }
 
+    /// 直接定位到 scrollback 偏移（0 = 顶部，total-len = 底部）。
+    pub fn scrollToOffset(self: *Wrapper, offset: usize) void {
+        self.term.scrollViewport(.{ .row = offset });
+    }
+    /// 返回 viewport 内 (x, y) 单元格的 OSC 8 URI；无链接返回 null。
+    /// 返回值借用终端页内存，仅在本次事件处理期间有效（下一次 feed/update 前）。
+    pub fn hyperlinkAt(self: *Wrapper, x: u16, y: u16) ?[]const u8 {
+        const screen = self.term.screens.active;
+        const pin = pinAt(&screen.pages, x, y) orelse return null;
+        const rac = pin.rowAndCell();
+        if (!rac.cell.hyperlink) return null;
+        const page = pin.node.page();
+        const id = page.lookupHyperlink(rac.cell) orelse return null;
+        const entry = page.hyperlink_set.get(page.memory, id);
+        const uri = entry.uri.slice(page.memory);
+        if (uri.len == 0) return null;
+        return uri;
+    }
+
     /// 鼠标拖拽选区：传入 viewport 内的格子坐标（左上为 0,0）。
     /// 设置词边界字符；`chars` 是配置里的 UTF-8 串（alacritty 的 semantic_escape_chars）。
     pub fn setEscapeChars(self: *Wrapper, chars: []const u8) void {

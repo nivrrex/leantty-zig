@@ -462,6 +462,75 @@ if start_app_cfg "$D" "$OUT/empty.toml"; then
   stop_app
 fi
 
+# ---- SB 滚动条：右侧 12px 槽不占列，拖动定位到顶/底 ----
+D="$OUT/extra-scrollbar.dump"
+rm -f "$D"
+if start_app "$D"; then
+  xdotool type --window "$WID" "seq 1 200"
+  xdotool key --window "$WID" Return
+  sleep 1.0
+  eval "$(xdotool getwindowgeometry --shell "$WID")"
+  cols=$(head -1 "$D" | sed -n 's/^# cols=\([0-9]*\).*/\1/p')
+  if [ -n "$cols" ] && [ "$WIDTH" -eq $((cols * 8 + 12)) ]; then
+    pass "SB-gutter-width"
+  else
+    fail "SB-gutter-width" "WIDTH=$WIDTH cols=$cols (期望 cols*8+12)"
+  fi
+  bx=$((WIDTH - 6))
+  xdotool mousemove --window "$WID" "$bx" $((HEIGHT - 8))
+  xdotool mousedown 1
+  xdotool mousemove --window "$WID" "$bx" 4
+  xdotool mouseup 1
+  sleep 0.5
+  if grep -qE '^1[[:space:]]*$' "$D"; then
+    pass "SB-drag-to-top"
+  else
+    fail "SB-drag-to-top" "$(grep -nE '^1([[:space:]]*)$' "$D" | head -1)"
+  fi
+  xdotool mousemove --window "$WID" "$bx" 4
+  xdotool mousedown 1
+  xdotool mousemove --window "$WID" "$bx" $((HEIGHT - 1))
+  xdotool mouseup 1
+  sleep 0.5
+  if grep -qE '^200[[:space:]]*$' "$D"; then
+    pass "SB-drag-to-bottom"
+  else
+    fail "SB-drag-to-bottom" "$(grep -nE '^200([[:space:]]*)$' "$D" | head -1)"
+  fi
+  stop_app
+fi
+
+# ---- HL OSC 8 超链接：Ctrl+左键调用系统打开器 ----
+FB="$OUT/fakebin"
+mkdir -p "$FB"
+cat >"$FB/xdg-open" <<EOF
+#!/bin/sh
+printf '%s' "\$1" > "$OUT/xdg-opened.txt"
+EOF
+chmod +x "$FB/xdg-open"
+cat >"$OUT/printlink.sh" <<'EOF'
+#!/bin/sh
+printf '\033]8;;https://example.com/test\033\\LINK\033]8;;\033\\\n'
+EOF
+D="$OUT/extra-hyperlink.dump"
+rm -f "$D" "$OUT/xdg-opened.txt"
+if start_app_env "$D" "PATH=$FB:$PATH"; then
+  xdotool type --window "$WID" "sh $OUT/printlink.sh"
+  xdotool key --window "$WID" Return
+  sleep 0.8
+  xdotool mousemove --window "$WID" 4 24
+  xdotool keydown ctrl
+  xdotool click 1
+  xdotool keyup ctrl
+  sleep 0.8
+  if [ -f "$OUT/xdg-opened.txt" ] && [ "$(cat "$OUT/xdg-opened.txt")" = "https://example.com/test" ]; then
+    pass "HL-ctrl-click-opens-url"
+  else
+    fail "HL-ctrl-click-opens-url" "$(cat "$OUT/xdg-opened.txt" 2>/dev/null)"
+  fi
+  stop_app
+fi
+
 # ---- L 配置鼠标绑定：Right = Paste ----
 cat >"$OUT/mouse.toml" <<'TOMLEOF'
 [[mouse.bindings]]

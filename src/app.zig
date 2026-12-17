@@ -17,6 +17,7 @@ const framepace = @import("framepace.zig");
 const font = @import("font.zig");
 const config = @import("config.zig");
 const keybind = @import("keybind.zig");
+const hyperlink = @import("hyperlink.zig");
 
 /// 格子像素尺寸：默认 8x16（与 Rust 侧一致，e2e 按此断言 cols/rows）。
 /// 可用 APP_CELL_W / APP_CELL_H 覆盖（字号较大时需要更大的格子，否则字形会被裁）。
@@ -149,7 +150,7 @@ pub fn run(alloc: std.mem.Allocator, cfg_in: Config, cfg_src: ?*config.Config) !
     )));
 
     const win = try x11.openAt(
-        cfg.cols * cell_w,
+        cfg.cols * cell_w + scrollbar.width,
         cfg.rows * cell_h,
         "leantty",
         cfg.window_x orelse -1,
@@ -234,7 +235,7 @@ pub fn run(alloc: std.mem.Allocator, cfg_in: Config, cfg_src: ?*config.Config) !
     defer writer.deinit();
 
     const xfd = x11.tty_fd(win);
-    var pixel_w: u32 = cfg.cols * cell_w;
+    var pixel_w: u32 = cfg.cols * cell_w + scrollbar.width;
     var pixel_h: u32 = cfg.rows * cell_h;
     var buf: [256 * 1024]u8 = undefined;
     var bg_verts: std.ArrayList(render.GpuBgVert) = .empty;
@@ -274,7 +275,8 @@ pub fn run(alloc: std.mem.Allocator, cfg_in: Config, cfg_src: ?*config.Config) !
                     pacer.force = true;
                     pixel_w = @intCast(@max(ev.width, 1));
                     pixel_h = @intCast(@max(ev.height, 1));
-                    const cols: u16 = @intCast(@max(pixel_w / cell_w, 1));
+                    const usable_w: u32 = pixel_w -| scrollbar.width;
+                    const cols: u16 = @intCast(@max(usable_w / cell_w, 1));
                     const rows: u16 = @intCast(@max(pixel_h / cell_h, 1));
                     term.resize(cols, rows);
                     p.resize(cols, rows);
@@ -1105,6 +1107,8 @@ var drag_press_cell: ?Cell = null;
 var drag_edge: i8 = 0;
 var drag_edge_cell: Cell = .{ .x = 0, .y = 0 };
 var drag_edge_last_ms: i64 = 0;
+/// 是否正在拖动右侧滚动条。
+var scrollbar_drag = false;
 /// 鼠标上报用：是否有按键按下（1002 的 motion 只在按下期间上报）。
 var mouse_down: bool = false;
 /// 连击检测（双击选词、三击选行）。
@@ -1120,9 +1124,50 @@ fn nowMs() i64 {
 
 const scrollbar = @import("scrollbar.zig");
 
+fn waitOpenChild(io: std.Io, child_in: std.process.Child) void {
+    var child = child_in;
+    _ = child.wait(io) catch {};
+}
+
+var open_io: ?std.Io.Threaded = null;
+
+fn getOpenIo() std.Io {
+    if (open_io == null) {
+        const env_ptr: [*:null]const ?[*:0]const u8 = @ptrCast(std.c.environ);
+        const environ: std.process.Environ = .{ .block = .{ .slice = std.mem.span(env_ptr) } };
+        open_io = std.Io.Threaded.init(std.heap.page_allocator, .{ .environ = environ });
+    }
+    return open_io.?.io();
+}
+
+fn openUri(uri: []const u8) void {
+    if (!hyperlink.allowed(uri)) return;
+    const io = getOpenIo();
+    var child = std.process.spawn(io, .{
+        .argv = &.{ "xdg-open", uri },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch |err| {
+        kdbg("kdbg hyperlink spawn error {}\n", .{err});
+        return;
+    };
+    const thread = std.Thread.spawn(.{}, waitOpenChild, .{ io, child }) catch {
+        child.kill(io);
+        return;
+    };
+    thread.detach();
+}
+
 /// 像素坐标是否落在右缘滚动条条带上（命中时不做选区，与 Rust 版一致）。
 fn onScrollbar(ev_x: c_int, pixel_w: u32) bool {
     return scrollbar.hitsBar(ev_x, pixel_w);
+}
+
+fn scrollbarDragTo(term: *vt.Wrapper, y: u32, pixel_h: u32) void {
+    const sb = term.scrollbar();
+    if (sb.total <= sb.len or pixel_h == 0) return;
+    term.scrollToOffset(scrollbar.offsetForY(y, sb.total, sb.len, pixel_h));
 }
 
 fn cellOf(ev_x: c_int, ev_y: c_int) Cell {
@@ -1219,6 +1264,10 @@ fn handleMotion(
         }
         return;
     }
+    if (scrollbar_drag) {
+        scrollbarDragTo(term, @intCast(@max(ev.y, 0)), pixel_h);
+        return;
+    }
     if (drag_mode == .none) return;
     const cur = cellOf(ev.x, ev.y);
     const rows: i32 = @intCast(term.rows());
@@ -1251,6 +1300,16 @@ fn handleButtonRelease(
     mouse_down = false;
     if (term.mouseReporting() and !shift) {
         sendMouse(term, p, writer, ev, pixel_w, pixel_h, .release, gbuttonFor(button), false);
+        return;
+    }
+    if (scrollbar_drag) {
+        scrollbar_drag = false;
+        drag_mode = .none;
+        drag_range = null;
+        drag_rect = false;
+        drag_start = null;
+        drag_press_cell = null;
+        drag_edge = 0;
         return;
     }
 
@@ -1444,7 +1503,8 @@ fn reloadConfig(
                     rend.metrics.ascent + rend.metrics.descent,
                 1,
             )));
-            const cols: u16 = @intCast(@max(pixel_w / cell_w, 1));
+            const usable_w: u32 = pixel_w -| scrollbar.width;
+            const cols: u16 = @intCast(@max(usable_w / cell_w, 1));
             const rows: u16 = @intCast(@max(pixel_h / cell_h, 1));
             term.resize(cols, rows);
             p.resize(cols, rows);
@@ -1637,8 +1697,34 @@ fn handleButton(
         }
     }
 
-    // 右缘滚动条条带：不当作选区起点。
-    if (button == 1 and onScrollbar(ev.x, pixel_w)) return;
+    // 右缘滚动条条带：开始拖动，不当作选区起点。
+    if (button == 1 and onScrollbar(ev.x, pixel_w)) {
+        const sb = term.scrollbar();
+        if (sb.total > sb.len) {
+            scrollbar_drag = true;
+            scrollbarDragTo(term, @intCast(@max(ev.y, 0)), pixel_h);
+        }
+        drag_mode = .none;
+        drag_range = null;
+        drag_rect = false;
+        drag_start = null;
+        drag_press_cell = null;
+        drag_edge = 0;
+        return;
+    }
+
+    // Ctrl+左键：OSC 8 显式超链接优先打开；非白名单或非链接仍走块选。
+    if (button == 1 and ctrl) {
+        if (term.hyperlinkAt(pos.x, pos.y)) |uri| {
+            kdbg("kdbg hyperlink click cell=({d},{d}) uri={s} allowed={}\n", .{ pos.x, pos.y, uri, hyperlink.allowed(uri) });
+            if (hyperlink.allowed(uri)) {
+                openUri(uri);
+                return;
+            }
+        } else {
+            kdbg("kdbg hyperlink click cell=({d},{d}) none\n", .{ pos.x, pos.y });
+        }
+    }
 
     // alacritty 默认：右键 ExpandSelection，中键 PasteSelection。
     if (button == 3) {

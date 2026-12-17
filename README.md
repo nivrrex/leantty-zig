@@ -72,7 +72,7 @@ Windows（`x86_64-windows-gnu`，可编译可运行，限制见下文）：
   `DECSET 1000/1002/1006` 会被转发，e2e 里 `\e[<0;X;YM`、拖动 `32;`、滚轮 `64;/65;` 都能跑通。
   注意这依赖 `conpty.dll`——回退到 inbox conhost 时鼠标上报会被丢弃（同时括号粘贴标记与
   kitty 的 CSI-u 也会丢，启动会打一行警告）。
-- **OSC 8 超链接**只画下划线，不可点击（VT 核心 API 不暴露 URI）。
+- **OSC 8 超链接**：支持 `Ctrl+左键` 用系统打开器打开（协议白名单 `http/https/mailto/file`）；不识别屏幕裸 URL，无键盘 hints。
 - **输入法内联预编辑不显示**：引擎把预编辑串发给自己的候选窗时（rime over IBus 就是如此），
   终端内看不到草稿，已提交文本正常。
 - 未实现、启动时会提示（`ignored_meaningful` 列表，与代码一致）：`window.padding.*`、

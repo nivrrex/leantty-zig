@@ -136,6 +136,8 @@ pub fn build(b: *std.Build) !void {
     } else {
         mod.linkSystemLibrary("gdi32", .{});
         mod.linkSystemLibrary("user32", .{});
+        // ShellExecuteW：打开 OSC 8 超链接
+        mod.linkSystemLibrary("shell32", .{});
         // IME：ImmGetContext / ImmSetCompositionWindow / ImmSetCandidateWindow
         mod.linkSystemLibrary("imm32", .{});
     }
