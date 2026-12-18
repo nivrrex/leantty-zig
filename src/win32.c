@@ -894,11 +894,22 @@ void w32_present(void *ctx, const w32_cell *cells, int cols, int rows,
 
     int need_w = cols * c->cell_w;
     int need_h = rows * c->cell_h;
+    RECT cr;
     int total_w = need_w + SCROLLBAR_WIDTH_PX;
-    if (ensure_buffer(c, total_w, need_h) != 0) return;
+    int total_h = need_h;
+    if (GetClientRect(c->hwnd, &cr)) {
+        int cw = cr.right - cr.left;
+        int ch = cr.bottom - cr.top;
+        if (cw > total_w) total_w = cw;
+        if (ch > total_h) total_h = ch;
+    }
+    if (total_w < need_w + SCROLLBAR_WIDTH_PX) total_w = need_w + SCROLLBAR_WIDTH_PX;
+    if (total_h < need_h) total_h = need_h;
+    if (ensure_buffer(c, total_w, total_h) != 0) return;
 
-    /* 先整屏铺默认背景（含右侧滚动条槽，避免文字被滚动条覆盖）。 */
-    fill_rect(c, 0, 0, total_w, need_h, default_bg);
+    /* 整客户区铺默认背景：cols/rows 向下取整后右侧/底部可能有不足一格的
+     * 余量；分辨率切换后若只画 cols*cell_w+12，余量会保持窗口黑底。 */
+    fill_rect(c, 0, 0, total_w, total_h, default_bg);
 
     int show_cursor = cursor_x >= 0 && cursor_x < cols &&
                       cursor_y >= 0 && cursor_y < rows;
@@ -982,7 +993,7 @@ void w32_present(void *ctx, const w32_cell *cells, int cols, int rows,
     }
 
     c->drawn_w = total_w;
-    c->drawn_h = need_h;
+    c->drawn_h = total_h;
     c->have_frame = 1;
     c->cursor_x = cursor_x;
     c->cursor_y = cursor_y;
@@ -994,17 +1005,22 @@ void w32_present(void *ctx, const w32_cell *cells, int cols, int rows,
         if (bar_w > total_w) bar_w = total_w;
         uint32_t tr = mix_rgb(default_bg, default_fg, 25);
         uint32_t tb = mix_rgb(default_bg, default_fg, 75);
-        fill_rect(c, total_w - bar_w, 0, bar_w, need_h, tr);
         int ty = sb_thumb_y;
         int th = sb_thumb_h;
+        if (need_h > 0 && total_h != need_h) {
+            ty = (int)((long long)ty * total_h / need_h);
+            th = (int)((long long)th * total_h / need_h);
+        }
+        fill_rect(c, total_w - bar_w, 0, bar_w, total_h, tr);
+        if (th < 8) th = 8;
         if (ty < 0) ty = 0;
-        if (ty + th > need_h) th = need_h - ty;
-        fill_rect(c, total_w - bar_w, ty, bar_w, th, tb);
+        if (ty + th > total_h) th = total_h - ty;
+        if (th > 0) fill_rect(c, total_w - bar_w, ty, bar_w, th, tb);
     }
 
     HDC dc = GetDC(c->hwnd);
     if (dc) {
-        BitBlt(dc, 0, 0, total_w, need_h, c->mem_dc, 0, 0, SRCCOPY);
+        BitBlt(dc, 0, 0, total_w, total_h, c->mem_dc, 0, 0, SRCCOPY);
         ReleaseDC(c->hwnd, dc);
     }
 }
