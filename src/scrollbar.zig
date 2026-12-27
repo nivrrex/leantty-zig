@@ -19,8 +19,11 @@ pub fn thumb(total: usize, offset: usize, len: usize, pixels: u32) ?Thumb {
     if (h > pixels) h = pixels;
     const max_off = total - len;
     const off_f: f64 = @floatFromInt(@min(offset, max_off));
-    const travel: f64 = track - @as(f64, @floatFromInt(h));
-    const y: u32 = @intFromFloat(travel * off_f / @as(f64, @floatFromInt(max_off)));
+    // 与 Rust scrollbar_geometry 同口径：按整条轨道比例定位再夹到可移动范围，
+    // 使拖动鼠标 y 与滑块位置在轨道中段一致（不能用 pixels-h 作分母）。
+    var y: u32 = @intFromFloat(track * off_f / @as(f64, @floatFromInt(max_off)));
+    const max_y = pixels - h;
+    if (y > max_y) y = max_y;
     return .{ .y = y, .h = h };
 }
 
@@ -60,6 +63,18 @@ test "命中测试：右缘 12px 算条带" {
     try std.testing.expect(hitsBar(1088, 1100)); // 1100-12 = 1088
     try std.testing.expect(!hitsBar(1087, 1100));
     try std.testing.expect(!hitsBar(0, 8)); // 窗口比条带还窄时不判命中
+}
+
+test "滚动条拖动 y 与滑块位置中段往返" {
+    const total: usize = 130;
+    const len: usize = 30;
+    const pixels: u32 = 600;
+    inline for ([_]u32{ 0, 150, 300, 450, 599 }) |y| {
+        const off = offsetForY(y, total, len, pixels);
+        const th = thumb(total, off, len, pixels).?;
+        const expect = if (y == 0) 0 else @min(y, pixels - th.h);
+        try std.testing.expectEqual(expect, th.y);
+    }
 }
 
 test "像素 y 映射到 scrollback offset" {

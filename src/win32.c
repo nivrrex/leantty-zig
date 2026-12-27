@@ -25,6 +25,8 @@
 #include "win32.h"
 #include "font_ft.h"
 
+static FILE *wide_fopen_utf8(const char *path, const char *mode);
+
 #include <ft2build.h>
 #include FT_FREETYPE_H
 
@@ -113,6 +115,7 @@ struct w32_ctx {
     int ime_px, ime_py;       /* 上次设置的候选窗位置（相同则不重复调用） */
     int ime_pos_valid;       /* 位置缓存是否已设置；(0,0) 是合法首格位置 */
     int swallow_ctrl;         /* 已被快捷键吃掉、需要丢弃的那个控制字符 */
+    int swallow_next_char;    /* 小键盘 KEY 路径已编码，丢弃随后 WM_CHAR */
     int last_vk;              /* 最近一次非 IME 键的 VK，供 EV_CHAR 匹配单键绑定 */
     int ime_mute_echo;      /* IME 结果串已自行提交：丢弃随后的 WM_(IME_)CHAR 回声 */
     int mouse_down;       /* 当前按下的按钮（0 = 没有） */
@@ -1599,6 +1602,7 @@ static int altgr_down(void) {
 static int handle_keydown(struct w32_ctx *c, WPARAM vk) {
     unsigned int st = mod_state(c);
     int seq = is_sequence_key(vk);
+    c->swallow_next_char = 0;
     DBG("[win] kd vk=%02X mods=%u seq=%d\n", (unsigned)vk, st, seq);
 
     /* Ctrl+Shift+C/V：本机剪贴板。必须在这里拦，否则 WM_CHAR 会把 0x03/0x16
@@ -1641,11 +1645,18 @@ static int handle_keydown(struct w32_ctx *c, WPARAM vk) {
     e.vk = (unsigned int)vk;
     e.state = st;
     push_event(c, &e);
+    if (seq && ((vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) || vk == VK_MULTIPLY ||
+        vk == VK_ADD || vk == VK_SUBTRACT || vk == VK_DECIMAL || vk == VK_DIVIDE))
+        c->swallow_next_char = 1;
     if (c->trace) fprintf(c->trace, "KEY vk=%02X mods=%u\n", (unsigned)vk, st);
     return seq || (st & 4) != 0;
 }
 
 static void handle_char(struct w32_ctx *c, unsigned int cp) {
+    if (c->swallow_next_char) {
+        c->swallow_next_char = 0;
+        return;
+    }
     /* IME 结果串已由 WM_IME_COMPOSITION 直接提交：随后系统回放的同批
      * WM_IME_CHAR/WM_CHAR 全部丢弃，直到下一次按键（见 handle_keydown）。 */
     if (c->ime_mute_echo) {
@@ -1744,7 +1755,22 @@ static int ime_take_result(struct w32_ctx *c, HIMC hImc) {
     }
     LONG got = ImmGetCompositionStringW(hImc, GCS_RESULTSTR, buf, bytes);
     int n = got > 0 ? (int)(got / (LONG)sizeof(wchar_t)) : 0;
-    for (int i = 0; i < n; i++) feed_surrogate(c, (unsigned int)buf[i]);
+    int prev_cr = 0;
+    for (int i = 0; i < n; i++) {
+        unsigned int u = (unsigned int)buf[i];
+        if (u == '\r') {
+            feed_surrogate(c, u);
+            prev_cr = 1;
+            continue;
+        }
+        if (u == '\n') {
+            if (!prev_cr) feed_surrogate(c, '\r');
+            prev_cr = 0;
+            continue;
+        }
+        prev_cr = 0;
+        feed_surrogate(c, u);
+    }
     if (buf != stackbuf) free(buf);
     if (c->trace) fprintf(c->trace, "IME result units=%d\n", n);
     return n;
@@ -1817,7 +1843,21 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const int n = WideCharToMultiByte(CP_UTF8, 0, wpath, (int)wlen, utf8,
                                               (int)sizeof(utf8), NULL, NULL);
             if (n <= 0) continue;
-            const size_t need = used + (size_t)n + 2;
+            int quote = 0;
+            for (int k = 0; k < n; k++) {
+                unsigned char ch = (unsigned char)utf8[k];
+                int safe = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                           (ch >= '0' && ch <= '9') || ch == '\\' || ch == '/' ||
+                           ch == '.' || ch == '-' || ch == '_' || ch == '~' ||
+                           ch == '+' || ch == '@' || ch == ':';
+                if (!safe) { quote = 1; break; }
+            }
+            size_t extra = (size_t)n + 1;
+            if (quote) {
+                extra += 2;
+                for (int k = 0; k < n; k++) if (utf8[k] == '"') extra++;
+            }
+            const size_t need = used + extra;
             if (need > cap) {
                 size_t ncap = cap * 2 + need;
                 unsigned char *grown = (unsigned char *)realloc(buf, ncap);
@@ -1825,8 +1865,17 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 buf = grown;
                 cap = ncap;
             }
-            memcpy(buf + used, utf8, (size_t)n);
-            used += (size_t)n;
+            if (quote) {
+                buf[used++] = '"';
+                for (int k = 0; k < n; k++) {
+                    if (utf8[k] == '"') buf[used++] = '\\';
+                    buf[used++] = (unsigned char)utf8[k];
+                }
+                buf[used++] = '"';
+            } else {
+                memcpy(buf + used, utf8, (size_t)n);
+                used += (size_t)n;
+            }
             buf[used++] = ' ';
         }
         DragFinish(drop);
@@ -1884,6 +1933,12 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         DBG("[win] focus=0\n");
         c->focused = 0;
         c->mod_track = 0; /* 失焦后可能收不到 keyup，清掉避免"卡住 Shift" */
+        if (c->mouse_down) {
+            int mb = c->mouse_down;
+            c->mouse_down = 0;
+            ReleaseCapture();
+            push_mouse(c, W32_MOUSE_RELEASE, mb);
+        }
         push_focus(c, 0);
         break;
 
@@ -1998,9 +2053,20 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MBUTTONUP: {
         int btn = msg == WM_LBUTTONUP ? W32_BTN_LEFT
                   : msg == WM_RBUTTONUP ? W32_BTN_RIGHT : W32_BTN_MIDDLE;
-        if (c->mouse_down == btn) c->mouse_down = 0;
-        ReleaseCapture();
+        if (c->mouse_down == btn) {
+            c->mouse_down = 0;
+            ReleaseCapture();
+        }
         push_mouse(c, W32_MOUSE_RELEASE, btn);
+        return 0;
+    }
+
+    case WM_CAPTURECHANGED: {
+        if (c->mouse_down) {
+            int btn = c->mouse_down;
+            c->mouse_down = 0;
+            push_mouse(c, W32_MOUSE_RELEASE, btn);
+        }
         return 0;
     }
 
@@ -2077,7 +2143,7 @@ void *w32_open(int cols, int rows, int cell_w, int cell_h, const char *title,
 
     const char *tr = getenv("LEANTTY_WIN_TRACE");
     if (tr && tr[0]) {
-        c->trace = fopen(tr, "a");
+        c->trace = wide_fopen_utf8(tr, "a");
         if (c->trace) setvbuf(c->trace, NULL, _IONBF, 0); /* 无缓冲，便于崩溃/退出后取证 */
     }
 
@@ -2313,13 +2379,27 @@ void w32_clipboard_write(const char *utf8, int len) {
 }
 
 /* 供 Zig 侧写调试文件用（Windows CRT 的 FILE* 不便跨模块传递，这里用封装）。 */
-void *w32_fopen(const char *path, const char *mode) { return (void *)fopen(path, mode); }
+static FILE *wide_fopen_utf8(const char *path, const char *mode) {
+    if (!path || !mode) return NULL;
+    wchar_t *wp = utf8_to_wide(path);
+    if (!wp) return NULL;
+    wchar_t wm[8];
+    if (MultiByteToWideChar(CP_UTF8, 0, mode, -1, wm, (int)(sizeof(wm) / sizeof(wm[0]))) <= 0) {
+        free(wp);
+        return NULL;
+    }
+    FILE *f = _wfopen(wp, wm);
+    free(wp);
+    return f;
+}
+
+void *w32_fopen(const char *path, const char *mode) { return (void *)wide_fopen_utf8(path, mode); }
 int w32_fwrite(const void *ptr, size_t size, size_t n, void *f) { return (int)fwrite(ptr, size, n, (FILE *)f); }
 int w32_fclose(void *f) { return fclose((FILE *)f); }
 
 /* 无缓冲打开（诊断用），同 Linux 侧 tty_fopen_unbuffered。 */
 void *w32_fopen_unbuffered(const char *path, const char *mode) {
-    FILE *f = fopen(path, mode);
+    FILE *f = wide_fopen_utf8(path, mode);
     if (!f) return NULL;
     setvbuf(f, NULL, _IONBF, 0);
     return f;
@@ -2345,7 +2425,7 @@ int w32_file_exists(const char *path) {
 
 int w32_read_file(const char *path, char *buf, int cap) {
     if (!path || !buf || cap <= 0) return -1;
-    FILE *f = fopen(path, "rb");
+    FILE *f = wide_fopen_utf8(path, "rb");
     if (!f) return -1;
     size_t n = fread(buf, 1, (size_t)cap - 1, f);
     int extra = fgetc(f);

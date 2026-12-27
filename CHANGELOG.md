@@ -1,5 +1,23 @@
 # 变更记录
 
+## 0.1.32
+
+### 全面审计修复
+
+- 配置：修复 `--font`/`APP_FONT_FAMILY` 不同步常规字体槽、示例字符串数组 fallback 不生效、scrollback 被 10KB 字节上限截断。
+- 热加载：修复 Linux/Windows 释放旧 arena 后仍读取旧配置、失败路径 arena 泄漏、Linux fallback 变更不触发字体重建。
+- 选区/复制：选区统一使用 Ghostty tracked pins；选区覆盖 inverse/faint 的顺序对齐 Rust；bracketed paste 正文过滤粘贴标记。
+- PTY/IBus：保留有效 `TERM`、cwd/argv 失败处理、大写入整段预检；IBus 缓冲扩大、UTF-8 安全截断、提交累积与换行归一。
+- 渲染：全量重绘清理网格外余量、滚动条消失清理右槽、GPU 尊重 cursor.visible；预编辑变化触发重绘并在 GPU 模式回落 CPU 叠加。
+- X11：补齐 PointerMotionMask；修复 INCR 大剪贴板粘贴分块竞态。
+- Windows：修复热加载 UAF、小键盘双发、显式 shell 配置、UTF-8 路径 fopen、DPI 变化格子尺寸刷新、IME 换行归一、拖放路径引用和捕获丢失复位。
+- 新增 `docs/AUDIT-2026-12-18.md` 记录审计证据、Rust 原版问题与保留差异。
+
+### 验证
+
+- Linux 单测 99/99；Linux/Windows 交叉构建通过。
+- Linux smoke 7/7、共享 e2e 16/16、附加 e2e 55/55、按键矩阵 49/49、GPU 对拍 2/2。
+
 ## 0.1.31
 
 ### 修复（Windows 分辨率切换黑条）

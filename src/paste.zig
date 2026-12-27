@@ -13,6 +13,8 @@
 //! paste"时改用 LF 分隔——子进程收到的是换行而不是回车，不会把每行当提交。
 //! 没要求 bracketed 的对端（cmd / powershell 等）保持 CR，行为不变。
 
+const std = @import("std");
+
 pub fn normalize(raw: []u8, bracketed: bool) usize {
     var len: usize = 0;
     var i: usize = 0;
@@ -30,6 +32,29 @@ pub fn normalize(raw: []u8, bracketed: bool) usize {
             raw[len] = b;
             len += 1;
         }
+    }
+    if (bracketed) len = filterBracketedMarkers(raw[0..len]);
+    return len;
+}
+
+/// 剔除剪贴板正文中的 bracketed paste 起止标记，避免正文提前结束粘贴。
+pub fn filterBracketedMarkers(raw: []u8) usize {
+    const start_marker = "\x1b[200~";
+    const end_marker = "\x1b[201~";
+    var len: usize = 0;
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (i + start_marker.len <= raw.len and std.mem.eql(u8, raw[i .. i + start_marker.len], start_marker)) {
+            i += start_marker.len;
+            continue;
+        }
+        if (i + end_marker.len <= raw.len and std.mem.eql(u8, raw[i .. i + end_marker.len], end_marker)) {
+            i += end_marker.len;
+            continue;
+        }
+        raw[len] = raw[i];
+        len += 1;
+        i += 1;
     }
     return len;
 }

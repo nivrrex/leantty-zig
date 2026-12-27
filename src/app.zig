@@ -18,6 +18,7 @@ const font = @import("font.zig");
 const config = @import("config.zig");
 const keybind = @import("keybind.zig");
 const hyperlink = @import("hyperlink.zig");
+const paste = @import("paste.zig");
 
 /// 格子像素尺寸：默认 8x16（与 Rust 侧一致，e2e 按此断言 cols/rows）。
 /// 可用 APP_CELL_W / APP_CELL_H 覆盖（字号较大时需要更大的格子，否则字形会被裁）。
@@ -414,7 +415,7 @@ pub fn run(alloc: std.mem.Allocator, cfg_in: Config, cfg_src: ?*config.Config) !
             break :blk false;
         };
         const sb_changed = sb.total != last_sb.total or sb.offset != last_sb.offset or sb.len != last_sb.len;
-        const dirty = term.rs.dirty != .false;
+        const dirty = term.rs.dirty != .false or preedit_dirty;
         // 输出积压时先不画：合并帧，避免被呈现/交换序列限速（真机 GPU + vsync 下实测 0.1 MB/s）。
         if (backlog and !pacer.force) {
             _ = std.posix.poll(&fds, 0) catch 0;
@@ -422,22 +423,17 @@ pub fn run(alloc: std.mem.Allocator, cfg_in: Config, cfg_src: ?*config.Config) !
         }
         if (!(dirty or cursor_changed or sb_changed or pacer.force)) {
             // 什么都不用画：睡到下一个事件（或 100ms），把 CPU 让出去
-            _ = std.posix.poll(&fds, 100) catch 0;
+            const idle_wait_ms: i32 = if (drag_mode != .none and drag_edge != 0) 30 else 100;
+            _ = std.posix.poll(&fds, idle_wait_ms) catch 0;
 
             // 拖选自动滚动：指针贴住视口上/下边缘时，即使鼠标不再移动也要持续滚动
-            if (drag_start != null and drag_edge != 0) {
+            if (drag_mode != .none and drag_edge != 0) {
                 const now = nowMs();
                 if (now - drag_edge_last_ms >= 30) {
                     drag_edge_last_ms = now;
                     // 每次滚 2 行：渲染一帧约 10–20ms，1 行/帧在手感上偏慢
                     term.scrollDelta(if (drag_edge > 0) 2 else -2);
-                    if (drag_start) |anchor| {
-                        _ = term.selectFromAnchor(
-                            anchor,
-                            @intCast(@max(drag_edge_cell.x, 0)),
-                            @intCast(@max(drag_edge_cell.y, 0)),
-                        );
-                    }
+                    extendDrag(term, @max(drag_edge_cell.x, 0), @max(drag_edge_cell.y, 0));
                     pacer.force = true;
                 }
             }
@@ -448,7 +444,47 @@ pub fn run(alloc: std.mem.Allocator, cfg_in: Config, cfg_src: ?*config.Config) !
         // 不会重写行的 row.selection，渲染侧必须自己判断（见 render.zig 的字段注释）。
         rend.selection_active = term.hasSelection();
         if (colors_dump_path) |path| dumpColors(path, term, &rend);
-        if (gpu_mode) {
+        // 候选窗跟随光标：光标、窗口位置、格子尺寸或预编辑变化时都重新上报。
+        // 必须在 GPU/CPU 分支之前执行，GPU 后端的候选窗位置同样要更新。
+        if (ibus) |h| {
+            if (term.rs.cursor.viewport) |vp| {
+                const pos = .{ @as(u32, vp.x), @as(u32, vp.y) };
+                var ox: c_int = 0;
+                var oy: c_int = 0;
+                _ = x11.tty_window_origin(win, &ox, &oy);
+                const report: CursorReport = .{
+                    .x = pos[0],
+                    .y = pos[1],
+                    .ox = ox,
+                    .oy = oy,
+                    .cw = cell_w,
+                    .ch = cell_h,
+                    .preedit = preedit_len > 0,
+                };
+                const changed = last_cursor_report == null or
+                    last_cursor_report.?.x != report.x or
+                    last_cursor_report.?.y != report.y or
+                    last_cursor_report.?.ox != report.ox or
+                    last_cursor_report.?.oy != report.oy or
+                    last_cursor_report.?.cw != report.cw or
+                    last_cursor_report.?.ch != report.ch or
+                    last_cursor_report.?.preedit != report.preedit or
+                    preedit_len > 0;
+                if (changed) {
+                    last_cursor_report = report;
+                    x11.tty_ibus_set_cursor(
+                        h,
+                        ox + @as(c_int, @intCast(pos[0] * cell_w)),
+                        oy + @as(c_int, @intCast((pos[1] + 1) * cell_h)),
+                        @intCast(cell_w * 2),
+                        @intCast(cell_h),
+                    );
+                }
+            }
+        }
+        // IME 预编辑期间回落到 CPU 叠加路径，保证 GPU 后端也能显示草稿；
+        // 普通 GPU 帧仍走图集直画。
+        if (gpu_mode and preedit_len == 0) {
             const gpu_t0 = timer.nowNs();
             bg_verts.clearRetainingCapacity();
             glyph_verts.clearRetainingCapacity();
@@ -472,8 +508,10 @@ pub fn run(alloc: std.mem.Allocator, cfg_in: Config, cfg_src: ?*config.Config) !
             };
             last_sb = .{ .total = sb.total, .offset = sb.offset, .len = sb.len };
             pacer.record(now_ms, @as(f64, @floatFromInt(timer.nowNs() - gpu_t0)) / 1_000_000.0);
+            preedit_dirty = false;
             continue;
         }
+        if (preedit_len > 0 or preedit_dirty) rend.mode = .full;
         const fb = rend.render(&term.rs, pixel_w, pixel_h) catch |err| {
             std.debug.print("render: {}\n", .{err});
             continue;
@@ -486,31 +524,6 @@ pub fn run(alloc: std.mem.Allocator, cfg_in: Config, cfg_src: ?*config.Config) !
                 rend.drawPreedit(preedit_buf[0..preedit_len], vp.x, vp.y, cell_w, cell_h, fg, bg);
             }
         }
-        // 候选窗跟随光标：光标或预编辑变化时都重新上报
-        if (ibus) |h| {
-            if (term.rs.cursor.viewport) |vp| {
-                const pos = .{ @as(u32, vp.x), @as(u32, vp.y) };
-                if (last_cursor_report == null or
-                    last_cursor_report.?.x != pos[0] or
-                    last_cursor_report.?.y != pos[1] or
-                    preedit_len > 0)
-                {
-                    last_cursor_report = .{ .x = pos[0], .y = pos[1] };
-                    var ox: c_int = 0;
-                    var oy: c_int = 0;
-                    _ = x11.tty_window_origin(win, &ox, &oy);
-                    // 对齐 Rust v0.2.3：X11 上输入法只接受一个点，锚点放在光标格
-                    // 下方、宽度给两格，避免候选窗盖住正在输入的行。
-                    x11.tty_ibus_set_cursor(
-                        h,
-                        ox + @as(c_int, @intCast(pos[0] * cell_w)),
-                        oy + @as(c_int, @intCast((pos[1] + 1) * cell_h)),
-                        @intCast(cell_w * 2),
-                        @intCast(cell_h),
-                    );
-                }
-            }
-        }
         x11.tty_present(win, fb.ptr, @intCast(pixel_w), @intCast(pixel_h));
         last_painted_cursor = .{
             .x = if (cur_vp) |vp| vp.x else 0,
@@ -519,10 +532,12 @@ pub fn run(alloc: std.mem.Allocator, cfg_in: Config, cfg_src: ?*config.Config) !
         };
         last_sb = .{ .total = sb.total, .offset = sb.offset, .len = sb.len };
         pacer.record(now_ms, @as(f64, @floatFromInt(timer.nowNs() - render_t0)) / 1_000_000.0);
+        preedit_dirty = false;
     }
 }
 
-var last_cursor_report: ?struct { x: u32, y: u32 } = null;
+const CursorReport = struct { x: u32, y: u32, ox: c_int, oy: c_int, cw: u32, ch: u32, preedit: bool };
+var last_cursor_report: ?CursorReport = null;
 /// 上一帧呈现时的光标位置/滚动条状态：用于在"屏幕没有任何变化"时跳过渲染与呈现
 /// （此前每一轮 pacer 到期都会重画并 XShmPutImage，空闲时白烧 ~12% CPU）。
 var last_painted_cursor: ?struct { x: u32, y: u32, visible: bool } = null;
@@ -604,17 +619,26 @@ fn pumpIbus(term: *vt.Wrapper, p: *pty.Pty) void {
     const h = ibus orelse return;
     x11.tty_ibus_pump(h);
 
-    var commit: [512]u8 = undefined;
+    var commit: [4096]u8 = undefined;
     const n = x11.tty_ibus_take_commit(h, &commit, commit.len);
     if (n > 0) {
         followBottom(term);
-        writePty(p, commit[0..@intCast(n)]);
+        const cn = paste.normalize(commit[0..@intCast(n)], false);
+        writePty(p, commit[0..cn]);
     }
 
     var cursor: c_int = 0;
     var visible: c_int = 0;
-    const plen = x11.tty_ibus_take_preedit(h, &preedit_buf, preedit_buf.len, &cursor, &visible);
-    preedit_len = if (visible != 0) @intCast(plen) else 0;
+    var tmp: [4096]u8 = undefined;
+    const plen = x11.tty_ibus_take_preedit(h, &tmp, tmp.len, &cursor, &visible);
+    const new_len: usize = if (visible != 0 and plen > 0) @intCast(plen) else 0;
+    const changed = new_len != preedit_len or
+        !std.mem.eql(u8, tmp[0..new_len], preedit_buf[0..preedit_len]);
+    if (changed) {
+        if (new_len > 0) @memcpy(preedit_buf[0..new_len], tmp[0..new_len]);
+        preedit_len = new_len;
+        preedit_dirty = true;
+    }
     preedit_cursor = cursor;
 }
 
@@ -940,7 +964,7 @@ var ibus: ?*x11.Ibus = null;
 var mod_held: ?c_uint = null;
 var mod_dirty: bool = false;
 /// 当前预编辑串（输入法组词中的草稿），由渲染层叠加显示。
-var preedit_buf: [512]u8 = undefined;
+var preedit_buf: [4096]u8 = undefined;
 /// APP_DUMP_COLORS=<path>：导出每格最终配色（与 Windows 侧同格式），用于跨平台配色对照。
 /// 把 `[font]` 的四个样式槽转成 NUL 结尾字符串交给 shim（启动与热加载共用）。
 fn buildStyles(cfg: *const Config, bufs: *[4][2][128]u8, styles: *[4]font.Style) void {
@@ -1063,6 +1087,7 @@ var colors_dump_path: ?[]const u8 = null;
 var gpu_mode: bool = false;
 var preedit_len: usize = 0;
 var preedit_cursor: i32 = 0;
+var preedit_dirty: bool = false;
 
 /// 键名与 keysym 的匹配（字母不区分大小写；其余按 X11 常用名）。
 fn keyMatches(spec_key: []const u8, keysym: c_uint) bool {
@@ -1372,6 +1397,18 @@ pub fn clipboardSink(text: []const u8) void {
 /// 策略：从默认值重建文件层，再重新应用 CLI/环境覆盖；删除配置键会恢复默认。
 /// 运行期更新配色、字体（家族/样式/回退链/字号）、键位与鼠标绑定、光标、滚动和选区行为。
 /// 进程级参数（shell/command、行列数、scrollback 行数、渲染后端）无法在运行中替换，
+/// 把进程级、热加载不改的字段复制进新 arena，避免旧 arena 释放后悬空。
+fn cloneRetainedAppConfig(alloc: std.mem.Allocator, cfg: *Config) !void {
+    cfg.shell = try alloc.dupe(u8, cfg.shell);
+    if (cfg.dump_path) |p| cfg.dump_path = try alloc.dupe(u8, p);
+    if (cfg.cwd) |p| cfg.cwd = try alloc.dupe(u8, p);
+    if (cfg.command.len != 0) {
+        const args = try alloc.alloc([]const u8, cfg.command.len);
+        for (cfg.command, 0..) |arg, i| args[i] = try alloc.dupe(u8, arg);
+        cfg.command = args;
+    }
+}
+
 /// 检测到变化时打印一行提示，与 alacritty 的处理一致。
 fn reloadConfig(
     alloc: std.mem.Allocator,
@@ -1399,7 +1436,8 @@ fn reloadConfig(
     // 每次从默认值重建文件层，再重新应用命令行/环境覆盖；这样删除配置键会恢复默认，
     // 而不是继续使用上一次解析留下的值。新 arena 仅在解析成功后替换旧 arena。
     var next_arena = std.heap.ArenaAllocator.init(alloc);
-    errdefer next_arena.deinit();
+    var keep_next_arena = false;
+    defer if (!keep_next_arena) next_arena.deinit();
     const next_alloc = next_arena.allocator();
     var next_src: config.Config = .{};
     next_src.reload_font_size = src.reload_font_size;
@@ -1422,10 +1460,6 @@ fn reloadConfig(
     if (next_src.reload_cell_w) |raw| config.apply(&next_src, "cell_w", raw);
     if (next_src.reload_cell_h) |raw| config.apply(&next_src, "cell_h", raw);
     if (warnings.items.len > 0) std.debug.print("{s}", .{warnings.items});
-
-    reload_arena.deinit();
-    reload_arena.* = next_arena;
-    src.* = next_src;
 
     var next = cfg.*;
     next.resetReloadable();
@@ -1463,6 +1497,10 @@ fn reloadConfig(
     next.live_reload = next_src.live_reload;
     next.keybindings = reloadKeybindings(&next_src);
     next.mouse_bindings = reloadMouseBindings(&next_src);
+    cloneRetainedAppConfig(next_alloc, &next) catch |err| {
+        std.debug.print("config: 重新加载分配失败（{t}），保留原配置\n", .{err});
+        return false;
+    };
 
     // 1) 配色：VT 的调色板/前景背景 + 渲染侧的选区/光标/粗体/淡色
     term.setColors(vtcolors.of(&next_src)) catch {};
@@ -1483,9 +1521,18 @@ fn reloadConfig(
     term.setEscapeChars(next.selection_escape_chars orelse config.default_semantic_escape_chars);
 
     // 3) 字体：字号/家族/样式/合成粗体变了才重建渲染器（字形缓存在渲染器里，必须换掉）
+    var fallback_changed = false;
+    for (next_src.font_fallbacks, src.font_fallbacks) |a, b| {
+        const aa: []const u8 = a orelse "";
+        const bb: []const u8 = b orelse "";
+        if (!std.mem.eql(u8, aa, bb)) {
+            fallback_changed = true;
+            break;
+        }
+    }
     const font_changed = next.font_size != cfg.font_size or
         next.font_synthetic_bold != cfg.font_synthetic_bold or
-        !fontStylesEqual(&next, cfg);
+        fallback_changed or !fontStylesEqual(&next, cfg);
     if (font_changed) {
         var style_bufs: [4][2][128]u8 = undefined;
         var styles: [4]font.Style = .{ .{}, .{}, .{}, .{} };
@@ -1523,6 +1570,10 @@ fn reloadConfig(
     if (next.command.len != 0 and cfg.command.len == 0) rw.writeAll("启动命令 ") catch {};
     if (rw.end > 0) std.debug.print("config: 以下改动需重启才生效：{s}\n", .{rw.buffered()});
 
+    reload_arena.deinit();
+    reload_arena.* = next_arena;
+    keep_next_arena = true;
+    src.* = next_src;
     cfg.* = next;
     blink_on = true;
     kdbg("kdbg reload: 已重新加载 {s}\n", .{path});
@@ -1608,6 +1659,15 @@ fn handlePaste(term: *vt.Wrapper, p: *pty.Pty, ev: *const x11.Event) void {
             end = i;
         }
         text = text[0..end];
+    }
+    var filtered_buf: ?[]u8 = null;
+    defer if (filtered_buf) |b| alloc.free(b);
+    if (term.bracketedPaste()) {
+        const tmp = alloc.alloc(u8, text.len) catch return;
+        @memcpy(tmp, text);
+        filtered_buf = tmp;
+        const filtered = paste.filterBracketedMarkers(tmp);
+        text = tmp[0..filtered];
     }
     kdbg("kdbg paste len={d} bracketed={}\n", .{ text.len, term.bracketedPaste() });
     if (getenv("LEANTTY_PASTE_DUMP")) |path_z| { // 诊断：把收到的粘贴原样落盘

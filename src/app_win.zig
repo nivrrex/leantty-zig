@@ -297,8 +297,15 @@ pub fn run(
     var cell_h: c_int = 0;
     w32.w32_cell_size(win, &cell_w, &cell_h);
 
-    // 命令行：按 Windows 规则引用每个 argv，避免路径/参数中的空格被拆分。
-    const cmd_slice = try cmdline.joinWindows(alloc, cfg.command, "cmd.exe /K chcp 65001>nul");
+    // 命令行：-e 优先；否则配置显式给了 shell 时使用它，最后回退 cmd。
+    const default_cmd = "cmd.exe /K chcp 65001>nul";
+    const shell_one = [_][]const u8{cfg.shell};
+    const cmd_slice = if (cfg.command.len != 0)
+        try cmdline.joinWindows(alloc, cfg.command, default_cmd)
+    else if (cfg.shell_explicit and cfg.shell.len > 0)
+        try cmdline.joinWindows(alloc, &shell_one, default_cmd)
+    else
+        try alloc.dupe(u8, default_cmd);
     defer alloc.free(cmd_slice);
     const cmd_buf = try alloc.allocSentinel(u8, cmd_slice.len, 0);
     defer alloc.free(cmd_buf);
@@ -439,8 +446,9 @@ pub fn run(
                     const new_rows = ev.rows;
                     if (new_cols != cols or new_rows != rows) {
                         resizeTerm(alloc, term, win, &cells, &cols, &rows, new_cols, new_rows);
-                        w32.w32_cell_size(win, &cell_w, &cell_h);
                     }
+                    // DPI/字体变化时行列数可能不变，但格子像素尺寸会变。
+                    w32.w32_cell_size(win, &cell_w, &cell_h);
                     needs_present = true;
                 },
                 EV_WHEEL => {
@@ -1499,7 +1507,8 @@ fn maybeReloadConfig(
     var next = cfg.*;
     next.resetReloadable();
     var next_arena = std.heap.ArenaAllocator.init(alloc);
-    errdefer next_arena.deinit();
+    var keep_next_arena = false;
+    defer if (!keep_next_arena) next_arena.deinit();
     const next_alloc = next_arena.allocator();
     var warnings: std.ArrayList(u8) = .empty;
     defer warnings.deinit(next_alloc);
@@ -1533,9 +1542,6 @@ fn maybeReloadConfig(
     };
     term.setDefaultCursorStyle(@as(?config.CursorStyle, next.cursor_style orelse .block));
 
-    reload_arena.deinit();
-    reload_arena.* = next_arena;
-
     // 1) 配色：term 已更新；其余每帧读取的全局在 arena 替换后更新。
     draw_bold_with_bright = next.colors_bold_bright;
     faint_enabled = next.colors_faint;
@@ -1567,6 +1573,11 @@ fn maybeReloadConfig(
 
     // 3) 其他运行时开关
     term.setEscapeChars(next.selection_escape_chars orelse config.default_semantic_escape_chars);
+
+    // 所有对旧 cfg/旧 arena 的读取（特别 fontConfigsEqual）都在替换前完成。
+    reload_arena.deinit();
+    reload_arena.* = next_arena;
+    keep_next_arena = true;
 
     if (restart_wanted)
         std.debug.print("config: 以下改动需重启才生效（行列数/scrollback/启动命令）\n", .{});
@@ -1880,9 +1891,9 @@ fn dumpSnapshot(alloc: std.mem.Allocator, path: []const u8, term: *vt.Wrapper, b
     if (path.len + 1 > pbuf.len) return;
     @memcpy(pbuf[0..path.len], path);
     pbuf[path.len] = 0;
-    const f = c_fopen(@ptrCast(&pbuf), "w") orelse return;
-    defer _ = c_fclose(f);
-    _ = c_fwrite(out.items.ptr, 1, out.items.len, f);
+    const f = w32.w32_fopen(@ptrCast(&pbuf), "w") orelse return;
+    defer _ = w32.w32_fclose(f);
+    _ = w32.w32_fwrite(out.items.ptr, 1, out.items.len, f);
 }
 
 extern fn fopen(path: [*:0]const u8, mode: [*:0]const u8) ?*anyopaque;

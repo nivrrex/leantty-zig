@@ -186,7 +186,7 @@ void *tty_open_at(int width, int height, const char *title, int x, int y) {
     XSelectInput(dpy, c->win,
                  KeyPressMask | KeyReleaseMask | StructureNotifyMask |
                      ExposureMask | FocusChangeMask | ButtonPressMask |
-                     ButtonReleaseMask | Button1MotionMask);
+                     ButtonReleaseMask | PointerMotionMask);
     /* 声明本窗口接收键盘输入：否则部分 WM 不会把焦点给它，
      * xdotool 的 XTEST 路径就会把按键送给别的窗口，表现为「丢字」。 */
     /* 声明本窗口接收键盘输入：否则部分 WM 不会把焦点给它，
@@ -960,7 +960,8 @@ int tty_next_event(void *ctx, tty_event *out) {
             c->paste_incr_len = 0;
             c->paste_incr_cap = 0;
             c->paste_incr_active = 1;
-            if (paste_incr_read(c)) return paste_incr_finish(c, out); /* 极小概率一次读完 */
+            // INCR 协议：删掉标记属性后应等待属主写入第一块并触发 PropertyNotify；
+            // 这里立即再读时属性通常还不存在，会被误判成 0 长结束块。
             return 0;
         }
         /* 整块交给 tty_paste_take()：事件里只放信号与长度。

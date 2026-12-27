@@ -181,7 +181,8 @@ pub const Renderer = struct {
 
         // 全量条件：首帧/尺寸变化、调用方要求全量、或幽灵态自己报告 full。
         const full = self.mode == .full or rs.dirty == .full or resized;
-        if (resized) @memset(self.fb, default_bg);
+        // 全量重绘必须连网格外的右缘/底部余量一起铺背景，否则改背景色或滚动条消失时残留旧像素。
+        if (full) @memset(self.fb, default_bg);
 
         self.last_painted_rows = 0;
         var y: usize = 0;
@@ -208,6 +209,10 @@ pub const Renderer = struct {
             const x = self.fb_w - bar_w;
             self.fillRect(x, 0, bar_w, self.fb_h, mix(default_bg, default_fg, 25));
             self.fillRect(x, thumb.y, bar_w, thumb.h, mix(default_bg, default_fg, 75));
+        } else {
+            // scrollback 被清空/滚动条消失时，右缘槽恢复背景色。
+            const bar_w = @min(scrollbar_width, self.fb_w);
+            self.fillRect(self.fb_w - bar_w, 0, bar_w, self.fb_h, default_bg);
         }
 
         self.prev_cursor = cur_cursor;
@@ -349,18 +354,27 @@ pub const Renderer = struct {
         fg: u32,
         bg: u32,
     ) void {
-        if (text.len == 0) return;
-        var cells: u32 = 0;
+        if (text.len == 0 or cell_w == 0 or cell_h == 0) return;
+        const usable_w: u32 = self.fb_w -| scrollbar_width;
+        const grid_cols: u32 = @max(usable_w / cell_w, 1);
+        var col: u32 = start_x;
+        var row: u32 = start_y;
         var it = std.unicode.Utf8View.initUnchecked(text).iterator();
         while (it.nextCodepoint()) |cp| {
             const wide = ghosttyWidth(cp) == 2;
-            const span = if (wide) cell_w * 2 else cell_w;
-            const cx = (start_x + cells) * cell_w;
-            const cy = start_y * cell_h;
+            const span_cells: u32 = if (wide) 2 else 1;
+            if (col + span_cells > grid_cols) {
+                row += 1;
+                col = 0;
+            }
+            if ((row + 1) * cell_h > self.fb_h) break;
+            const span = span_cells * cell_w;
+            const cx = col * cell_w;
+            const cy = row * cell_h;
             self.fillRect(cx, cy, span, cell_h, bg);
             self.fillRect(cx, cy + cell_h -| 1, span, 1, fg);
             self.drawGlyph(@intCast(cp), cx, cy, span, cell_h, fg, wide, 0);
-            cells += if (wide) 2 else 1;
+            col += span_cells;
         }
     }
 
@@ -827,7 +841,7 @@ pub const Renderer = struct {
         }
 
         // 光标
-        if (show_cursor) cur: {
+        if (show_cursor and rs.cursor.visible) cur: {
             const vp = rs.cursor.viewport orelse break :cur;
             const cx: u32 = @intCast(vp.x);
             const cy: u32 = @intCast(vp.y);

@@ -101,15 +101,26 @@ struct tty_ibus {
     IBusBus *bus;
     IBusInputContext *ic;
     /* 待取走的提交/预编辑文本（信号回调写入，宿主取走） */
-    char commit[512];
+    char commit[4096];
     int commit_len;
-    char preedit[512];
+    char preedit[4096];
     int preedit_len;
     int preedit_cursor;
     int preedit_visible;
 };
 
 static int dbg_on(void) { return getenv("LEANTTY_KDBG") != NULL; }
+
+static int utf8_prefix_len(const char *s, int n) {
+    int i = 0;
+    while (i < n) {
+        unsigned char c = (unsigned char)s[i];
+        int l = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 1;
+        if (i + l > n) break;
+        i += l;
+    }
+    return i;
+}
 
 static void on_commit(IBusInputContext *ic, IBusText *text, gpointer user) {
     if (dbg_on()) fprintf(stderr, "ibuscb commit text=%s\n", text ? api.p_ibus_text_get_text(text) : "(null)");
@@ -119,10 +130,12 @@ static void on_commit(IBusInputContext *ic, IBusText *text, gpointer user) {
     const char *t = api.p_ibus_text_get_text(text);
     if (!t) return;
     int n = (int)strlen(t);
-    if (n >= (int)sizeof(s->commit)) n = (int)sizeof(s->commit) - 1;
-    memcpy(s->commit, t, (size_t)n);
-    s->commit[n] = 0;
-    s->commit_len = n;
+    int room = (int)sizeof(s->commit) - 1 - s->commit_len;
+    if (room <= 0) return;
+    if (n > room) n = utf8_prefix_len(t, room);
+    memcpy(s->commit + s->commit_len, t, (size_t)n);
+    s->commit_len += n;
+    s->commit[s->commit_len] = 0;
 }
 
 static void on_preedit(IBusInputContext *ic, IBusText *text, guint cursor, gboolean visible, gpointer user) {
@@ -131,7 +144,7 @@ static void on_preedit(IBusInputContext *ic, IBusText *text, guint cursor, gbool
     if (!s) return;
     const char *t = text ? api.p_ibus_text_get_text(text) : NULL;
     int n = t ? (int)strlen(t) : 0;
-    if (n >= (int)sizeof(s->preedit)) n = (int)sizeof(s->preedit) - 1;
+    if (n >= (int)sizeof(s->preedit)) n = utf8_prefix_len(t, (int)sizeof(s->preedit) - 1);
     if (n > 0) memcpy(s->preedit, t, (size_t)n);
     s->preedit[n] = 0;
     s->preedit_len = n;
@@ -236,9 +249,10 @@ void tty_ibus_pump(void *handle) {
 
 int tty_ibus_take_commit(void *handle, char *buf, int cap) {
     struct tty_ibus *s = handle;
-    if (!s || s->commit_len <= 0) return 0;
-    int n = s->commit_len < cap - 1 ? s->commit_len : cap - 1;
-    memcpy(buf, s->commit, (size_t)n);
+    if (!s || s->commit_len <= 0 || cap <= 0) return 0;
+    int maxn = cap - 1;
+    int n = s->commit_len < maxn ? s->commit_len : utf8_prefix_len(s->commit, maxn);
+    if (n > 0) memcpy(buf, s->commit, (size_t)n);
     buf[n] = 0;
     s->commit_len = 0;
     s->commit[0] = 0;
@@ -248,7 +262,13 @@ int tty_ibus_take_commit(void *handle, char *buf, int cap) {
 int tty_ibus_take_preedit(void *handle, char *buf, int cap, int *cursor, int *visible) {
     struct tty_ibus *s = handle;
     if (!s) return 0;
-    int n = s->preedit_len < cap - 1 ? s->preedit_len : cap - 1;
+    if (cap <= 0) {
+        if (cursor) *cursor = s->preedit_cursor;
+        if (visible) *visible = s->preedit_visible;
+        return 0;
+    }
+    int maxn = cap - 1;
+    int n = s->preedit_len < maxn ? s->preedit_len : utf8_prefix_len(s->preedit, maxn);
     if (n > 0) memcpy(buf, s->preedit, (size_t)n);
     buf[n] = 0;
     if (cursor) *cursor = s->preedit_cursor;

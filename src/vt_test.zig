@@ -111,6 +111,19 @@ test "V4c 清屏后光标归位" {
     try std.testing.expectEqual(@as(u21, 0), codepointAt(term, 0, 0));
 }
 
+test "scrollback 不受 ghostty 默认 10KB 字节上限截断" {
+    const term = try newTerm(80, 10);
+    defer term.destroy();
+    var line_buf: [128]u8 = undefined;
+    var i: usize = 0;
+    while (i < 200) : (i += 1) {
+        const line = try std.fmt.bufPrint(&line_buf, "line-{d:0>3}-0123456789abcdefghijklmnopqrstuvwxyz\r\n", .{i});
+        term.feed(line);
+    }
+    try term.update();
+    try std.testing.expect(term.scrollbackRows() >= 100);
+}
+
 test "V4d scrollback 行数与末行内容" {
     const term = try newTerm(24, 24);
     defer term.destroy();
@@ -433,6 +446,22 @@ test "选区：右键扩展从当前起点延伸到目标格" {
     defer writer.deinit();
     try std.testing.expect(try term.copySelection(&writer.writer));
     try std.testing.expectEqualStrings("WORD1 WORD2", writer.written());
+}
+
+test "选区使用 tracked pins，scrollback 滚动后仍指向原内容" {
+    const term = try newTerm(20, 4);
+    defer term.destroy();
+    term.feed("aaa\r\nbbb\r\nccc\r\n");
+    try term.update();
+    try std.testing.expect(term.selectRange(0, 0, 2, 0));
+    var i: usize = 0;
+    while (i < 40) : (i += 1) term.feed("line\r\n");
+    try term.update();
+
+    var writer: std.Io.Writer.Allocating = .init(alloc);
+    defer writer.deinit();
+    try std.testing.expect(try term.copySelection(&writer.writer));
+    try std.testing.expectEqualStrings("aaa", writer.written());
 }
 
 test "复制：无选区时全选并格式化为纯文本" {
@@ -911,6 +940,12 @@ test "paste.normalize bracketed: CR becomes LF (ConPTY workaround)" {
     var buf = [_]u8{ 'a', 0x0D, 0x0A, 'b', 0x0D, 'c' };
     const n = paste.normalize(&buf, true);
     try std.testing.expectEqualStrings("a" ++ [_]u8{0x0A} ++ "b" ++ [_]u8{0x0A} ++ "c", buf[0..n]);
+}
+
+test "paste.normalize bracketed filters embedded paste markers" {
+    var buf = [_]u8{ 'a', 0x1b, '[', '2', '0', '1', '~', 'b', 0x1b, '[', '2', '0', '0', '~', 'c' };
+    const n = paste.normalize(&buf, true);
+    try std.testing.expectEqualStrings("abc", buf[0..n]);
 }
 
 test "paste.normalize all NUL gives 0" {

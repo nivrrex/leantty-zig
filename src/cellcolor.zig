@@ -109,6 +109,9 @@ pub fn resolve(
         };
     }
     var bg = resolveBg(rs, c) orelse rgbOf(rs.colors.background);
+    // Rust decide 的选区覆盖使用 cell 的原始前景/背景，而不是 inverse/faint 后的值。
+    const orig_fg = fg;
+    const orig_bg = bg;
 
     if (p.bold_bright and c.raw.style_id != 0 and c.style.flags.bold) {
         switch (c.style.fg_color) {
@@ -116,16 +119,6 @@ pub fn resolve(
                 fg = rgbOf(rs.colors.palette[idx + 8]);
             },
             .none, .rgb => {},
-        }
-    }
-
-    if (selected) {
-        if (p.selection_bg) |sb| bg = sb;
-        if (p.selection_fg) |sf| fg = sf;
-        if (p.selection_bg == null and p.selection_fg == null) {
-            const tmp = bg;
-            bg = fg;
-            fg = tmp;
         }
     }
 
@@ -137,6 +130,18 @@ pub fn resolve(
         }
         if (c.style.flags.faint and p.faint) fg = mix(bg, fg, p.faint_percent);
         if (c.style.flags.invisible) fg = bg;
+    }
+
+    // 选区在 inverse/faint/invisible 之后覆盖：无配置时用原始反色，
+    // 有配置时使用配置色（Rust decide.rs:92-105）。
+    if (selected) {
+        if (p.selection_bg == null and p.selection_fg == null) {
+            bg = orig_fg;
+            fg = orig_bg;
+        } else {
+            if (p.selection_bg) |sb| bg = sb;
+            if (p.selection_fg) |sf| fg = sf;
+        }
     }
 
     return .{ .fg = fg, .bg = bg };
@@ -228,14 +233,22 @@ test "invisible 前景=背景" {
     try testing.expectEqual(got.bg, got.fg);
 }
 
-test "selection 与 inverse 的组合顺序固定" {
+test "selection 覆盖 inverse：配置色不被反色抵消" {
     const rs = testRs();
     const c = cellWith(pal(1), false, false, true, false);
     const p: Params = .{ .selection_bg = 0x112233, .selection_fg = 0x445566 };
     const got = resolve(&rs, c, true, p);
-    // 先应用选区色，再执行 inverse：两平台必须得到同一结果。
-    try testing.expectEqual(@as(u32, 0x445566), got.bg);
-    try testing.expectEqual(@as(u32, 0x112233), got.fg);
+    try testing.expectEqual(@as(u32, 0x112233), got.bg);
+    try testing.expectEqual(@as(u32, 0x445566), got.fg);
+}
+
+test "selection 无配置时覆盖 inverse 而不是抵消" {
+    const rs = testRs();
+    const c = cellWith(pal(1), false, false, true, false);
+    const got = resolve(&rs, c, true, .{});
+    // 原始前景 #B94B4B、原始背景 #F3F1E9：选区应反色可见，不能与 inverse 抵消。
+    try testing.expectEqual(@as(u32, 0xB94B4B), got.bg);
+    try testing.expectEqual(@as(u32, 0xF3F1E9), got.fg);
 }
 
 test "selection：无配置时反色，有配置时用配置色" {

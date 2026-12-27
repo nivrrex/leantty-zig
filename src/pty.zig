@@ -76,12 +76,15 @@ pub const Pty = struct {
         const m: linux.fd_t = master;
         const s: linux.fd_t = slave;
 
+        const argv_storage = try alloc.alloc(?[*:0]const u8, args.items.len + 2);
+
         const rc = linux.fork();
         switch (linux.errno(rc)) {
             .SUCCESS => {},
             else => {
                 _ = linux.close(master);
                 _ = linux.close(slave);
+                alloc.free(argv_storage);
                 return error.ForkFailed;
             },
         }
@@ -94,23 +97,24 @@ pub const Pty = struct {
             _ = linux.dup2(s, 2);
             if (s > 2) _ = linux.close(s);
             _ = linux.close(m);
-            _ = setenv("TERM", "xterm-256color", 1);
+            const term_env = std.c.getenv("TERM");
+            const term_missing = term_env == null or std.mem.eql(u8, std.mem.span(term_env.?), "") or
+                std.mem.eql(u8, std.mem.span(term_env.?), "dumb");
+            if (term_missing) _ = setenv("TERM", "xterm-256color", 1);
             _ = setenv("SHELL", shell_z, 1);
 
             if (cwd) |dir| {
                 var cbuf: [std.fs.max_path_bytes]u8 = undefined;
-                if (dir.len + 1 <= cbuf.len) {
-                    @memcpy(cbuf[0..dir.len], dir);
-                    cbuf[dir.len] = 0;
-                    _ = linux.chdir(@ptrCast(&cbuf));
-                }
+                if (dir.len + 1 > cbuf.len) linux.exit(127);
+                @memcpy(cbuf[0..dir.len], dir);
+                cbuf[dir.len] = 0;
+                if (linux.errno(linux.chdir(@ptrCast(&cbuf))) != .SUCCESS) linux.exit(127);
             }
 
-            var argv_buf: [64]?[*:0]const u8 = undefined;
             var argc: usize = 0;
             for (args.items) |a| {
-                if (argc + 1 >= argv_buf.len) break;
-                argv_buf[argc] = a.ptr;
+                if (argc + 1 >= argv_storage.len) break;
+                argv_storage[argc] = a.ptr;
                 argc += 1;
             }
             // -e/--command 给的是完整 argv：argv[0] 就是要 exec 的程序。
@@ -118,15 +122,15 @@ pub const Pty = struct {
             // 于是 `-e python3 -c 'x'` 实际在跑 bash（bash 把 -c 当成自己的参数）。
             var exec_z: [*:0]const u8 = shell_z;
             if (argc == 0) {
-                argv_buf[0] = shell_z;
+                argv_storage[0] = shell_z;
                 argc = 1;
             } else {
                 exec_z = args.items[0].ptr;
             }
-            argv_buf[argc] = null;
+            argv_storage[argc] = null;
 
             const envp: [*:null]const ?[*:0]const u8 = @ptrCast(std.c.environ);
-            const argv_z: [*:null]const ?[*:0]const u8 = @ptrCast(&argv_buf);
+            const argv_z: [*:null]const ?[*:0]const u8 = @ptrCast(argv_storage.ptr);
             _ = linux.execve(exec_z, argv_z, envp);
             linux.exit(127);
         }
@@ -134,6 +138,7 @@ pub const Pty = struct {
         // 父进程：释放从端，主端改非阻塞。fork 后子进程有独立地址空间，
         // 父进程可以立即释放参数副本。
         _ = linux.close(s);
+        alloc.free(argv_storage);
         for (args.items) |z| alloc.free(z);
         args.clearRetainingCapacity();
         const fl = linux.fcntl(m, linux.F.GETFL, 0);
@@ -177,6 +182,7 @@ pub const Pty = struct {
     pub fn write(self: *Pty, alloc: std.mem.Allocator, bytes: []const u8) !void {
         if (self.closed) return error.Closed;
         if (bytes.len == 0) return;
+        if (self.pending.items.len == 0 and bytes.len > max_pending_bytes) return error.PendingBufferFull;
         if (self.pending.items.len > 0) {
             try self.queue(alloc, bytes);
             _ = try self.flush();

@@ -134,7 +134,10 @@ pub const Wrapper = struct {
         self.term = try gh.Terminal.init(gh.TinyIo.init.io(), alloc, .{
             .cols = grid_cols,
             .rows = grid_rows,
-            .max_scrollback_lines = if (scrollback_lines > 0) @intCast(scrollback_lines) else null,
+            // ghostty 默认只按 10_000 字节限制历史，会远早于行数上限裁掉；
+            // 这里用行数控制历史，关闭字节上限（配置 0 仍按 10000 行默认）。
+            .max_scrollback_bytes = null,
+            .max_scrollback_lines = if (scrollback_lines > 0) @intCast(scrollback_lines) else 10_000,
             .colors = term_colors,
         });
         // 默认光标形状：写进活动屏幕的 cursor.cursor_style，DECSCUSR 之后仍会覆盖它。
@@ -313,8 +316,7 @@ pub const Wrapper = struct {
 
     pub fn setSelectionRange(self: *Wrapper, range: SelectionRange, rect: bool) void {
         const screen = self.term.screens.active;
-        if (screen.selection) |old| old.deinit(screen);
-        screen.selection = gh.Selection.init(range.start, range.end, rect);
+        screen.select(gh.Selection.init(range.start, range.end, rect)) catch return;
         self.rs.dirty = .full;
     }
 
@@ -324,8 +326,7 @@ pub const Wrapper = struct {
         const sel = screen.selection orelse return false;
         const end = pinAt(&screen.pages, x, y) orelse return false;
         const start = sel.start();
-        if (screen.selection) |old| old.deinit(screen);
-        screen.selection = gh.Selection.init(start, end, false);
+        screen.select(gh.Selection.init(start, end, false)) catch return false;
         self.rs.dirty = .full;
         return true;
     }
@@ -343,8 +344,7 @@ pub const Wrapper = struct {
     pub fn selectFromAnchorMode(self: *Wrapper, anchor: Anchor, x: u16, y: u16, rect: bool) bool {
         const screen = self.term.screens.active;
         const end = pinAt(&screen.pages, x, y) orelse return false;
-        if (screen.selection) |old| old.deinit(screen);
-        screen.selection = gh.Selection.init(anchor, end, rect);
+        screen.select(gh.Selection.init(anchor, end, rect)) catch return false;
         self.rs.dirty = .full;
         return true;
     }
@@ -354,8 +354,7 @@ pub const Wrapper = struct {
         const pages = &screen.pages;
         const start = pinAt(pages, start_x, start_y) orelse return false;
         const end = pinAt(pages, end_x, end_y) orelse return false;
-        if (screen.selection) |old| old.deinit(screen);
-        screen.selection = gh.Selection.init(start, end, false);
+        screen.select(gh.Selection.init(start, end, false)) catch return false;
         // 选区变化不影响"内容脏行"，必须显式要求一次全量重绘，否则高亮不出现。
         self.rs.dirty = .full;
         return true;
@@ -368,8 +367,7 @@ pub const Wrapper = struct {
         // 边界来自 [selection] semantic_escape_chars（默认空白），与 alacritty 同义。
         if (self.word_boundary_count == 0) self.setEscapeChars("");
         const sel = screen.selectWord(pin, self.word_boundaries[0..self.word_boundary_count]) orelse return false;
-        if (screen.selection) |old| old.deinit(screen);
-        screen.selection = sel;
+        screen.select(sel) catch return false;
         self.rs.dirty = .full;
         return true;
     }
@@ -379,8 +377,7 @@ pub const Wrapper = struct {
         const screen = self.term.screens.active;
         const pin = pinAt(&screen.pages, x, y) orelse return false;
         const sel = screen.selectLine(.{ .pin = pin }) orelse return false;
-        if (screen.selection) |old| old.deinit(screen);
-        screen.selection = sel;
+        screen.select(sel) catch return false;
         self.rs.dirty = .full;
         return true;
     }
@@ -396,8 +393,7 @@ pub const Wrapper = struct {
 
     pub fn clearSelection(self: *Wrapper) void {
         const screen = self.term.screens.active;
-        if (screen.selection) |old| old.deinit(screen);
-        screen.selection = null;
+        screen.clearSelection();
         self.rs.dirty = .full;
     }
 

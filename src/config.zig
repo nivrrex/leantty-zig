@@ -230,7 +230,12 @@ pub fn apply(cfg: *Config, key: []const u8, value_in: []const u8) void {
             if (n > 0 and n <= 1000) cfg.rows = @intCast(n);
         }
     } else if (std.mem.eql(u8, key, keys.font_family) or std.mem.eql(u8, key, "APP_FONT_FAMILY")) {
-        if (value.len > 0) cfg.font_family = value;
+        if (value.len > 0) {
+            cfg.font_family = value;
+            // 配置里若已有 [font.normal] family，buildStyles 优先读 font_styles[0]；
+            // 命令行/环境变量覆盖必须同步常规槽，否则覆盖不生效。
+            cfg.font_normal.family = value;
+        }
     } else if (std.mem.eql(u8, key, keys.font_size) or std.mem.eql(u8, key, "APP_FONT_SIZE")) {
         if (parseFontSize(value)) |n| cfg.font_size = n;
     } else if (std.mem.eql(u8, key, keys.cell_w) or std.mem.eql(u8, key, "APP_CELL_W")) {
@@ -361,7 +366,8 @@ pub fn applyToml(cfg: *Config, alloc: std.mem.Allocator, text: []const u8, warn:
                 cfg.mouse_bindings[idx] = b;
             }
         } else if (std.mem.startsWith(u8, e.key, "font.fallback[") and
-            std.mem.endsWith(u8, e.key, "].family"))
+            (std.mem.endsWith(u8, e.key, "].family") or
+                !std.mem.containsAtLeast(u8, e.key, 1, "].")))
         {
             if (e.value == .string and e.value.string.len > 0) {
                 const bracket = std.mem.indexOfScalar(u8, e.key, '[') orelse 0;
@@ -685,6 +691,26 @@ test "配置边界：非法颜色不中断后续键，越界位置与未知字�
     try std.testing.expectEqual(@as(?[]const u8, null), cfg.font_family);
     try std.testing.expect(std.mem.indexOf(u8, warn.items, "颜色值无法解析") != null);
     try std.testing.expect(std.mem.indexOf(u8, warn.items, "超出 i32 范围") != null);
+}
+
+test "配置：font.family 覆盖同步常规槽，fallback 支持字符串数组" {
+    var cfg: Config = .{};
+    cfg.font_normal.family = "FromConfig";
+    apply(&cfg, "font_family", "FromCLI");
+    try std.testing.expectEqualStrings("FromCLI", cfg.font_normal.family.?);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var warn: std.ArrayList(u8) = .empty;
+    defer warn.deinit(a);
+    var cfg2: Config = .{};
+    try applyToml(&cfg2, a,
+        \\[font]
+        \\fallback = ["HYQiHei", "Symbola"]
+    , &warn);
+    try std.testing.expectEqualStrings("HYQiHei", cfg2.font_fallbacks[0].?);
+    try std.testing.expectEqualStrings("Symbola", cfg2.font_fallbacks[1].?);
 }
 
 test "resetReloadable：删除的配置恢复默认，进程级字段与字号覆盖保留" {
